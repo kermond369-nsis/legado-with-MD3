@@ -630,7 +630,7 @@ class MimoDirectorUseCaseTest {
                 ),
             ),
         )
-        val analyzedChapters = mutableListOf<Int>()
+        val analyzedChapters = java.util.Collections.synchronizedList(mutableListOf<Int>())
         val pNext = CanonicalSpeechParagraph(0, "下一章开始了。", 0)
         val atomsNext = AiSpeechAtomizer.atomize(pNext)
         val fakeAiText = FakeAiTextGateway {
@@ -662,6 +662,7 @@ class MimoDirectorUseCaseTest {
             autoDesignScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
         )
         var nextIsCached = false
+        val schedulerJob = SupervisorJob()
         val scheduler = MimoBackgroundDirectorScheduler(
             chapterDirectorUseCase = directorUseCase,
             directorGateway = directorRepo,
@@ -670,23 +671,36 @@ class MimoDirectorUseCaseTest {
                 BookChapter(url = "ch-$index", title = "第${index + 1}章", bookUrl = bookUrl, index = index)
             },
             hasCachedContent = { _, _ -> nextIsCached },
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+            scope = CoroutineScope(schedulerJob + Dispatchers.Unconfined),
         )
+        suspend fun awaitScheduledJobs() {
+            withTimeout(5_000L) {
+                schedulerJob.children.toList().forEach { it.join() }
+            }
+        }
         val book = Book(bookUrl = "book://sched", name = "测试书")
 
-        // 50% 不触发
-        scheduler.onChapterProgress(book, 0, 0.50f)
-        assertTrue(analyzedChapters.isEmpty())
+        try {
+            // 50% 不触发
+            scheduler.onChapterProgress(book, 0, 0.50f)
+            awaitScheduledJobs()
+            assertTrue(analyzedChapters.isEmpty())
 
-        // 60% 但下一章未缓存：严禁触发抓章或分析
-        scheduler.onChapterProgress(book, 0, 0.60f)
-        assertTrue(analyzedChapters.isEmpty())
+            // 60% 但下一章未缓存：严禁触发抓章或分析
+            scheduler.onChapterProgress(book, 0, 0.60f)
+            awaitScheduledJobs()
+            assertTrue(analyzedChapters.isEmpty())
 
-        // 下一章已缓存后到达 55%：触发且仅触发一次
-        nextIsCached = true
-        scheduler.onChapterProgress(book, 0, 0.55f)
-        scheduler.onChapterProgress(book, 0, 0.75f)
-        assertEquals(listOf(1), analyzedChapters)
+            // 下一章已缓存后到达 55%：触发且仅触发一次
+            nextIsCached = true
+            scheduler.onChapterProgress(book, 0, 0.55f)
+            scheduler.onChapterProgress(book, 0, 0.75f)
+            awaitScheduledJobs()
+            assertEquals(listOf(1), analyzedChapters.toList())
+            assertNotNull(directorRepo.getChapterScript(book.bookUrl, 1))
+        } finally {
+            schedulerJob.cancel()
+        }
     }
 
     @Test
