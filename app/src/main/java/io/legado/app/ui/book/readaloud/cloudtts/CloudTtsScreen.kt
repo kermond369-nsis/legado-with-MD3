@@ -53,6 +53,7 @@ import io.legado.app.data.entities.HttpTTS
 import io.legado.app.domain.model.readaloud.CloudTtsProviderType
 import io.legado.app.domain.model.readaloud.ReadAloudVoice
 import io.legado.app.domain.model.readaloud.profile
+import io.legado.app.feature.readaloud.mimo.MimoEngineEditorSection
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.theme.adaptiveContentPadding
 import io.legado.app.ui.widget.components.AppFloatingActionButton
@@ -1048,6 +1049,14 @@ private fun CloudTtsEngineEditorContent(
                         editor.optionsJson,
                         { update(editor.copy(optionsJson = it)) },
                         stringResource(R.string.cloud_tts_options_json)
+                    )
+                }
+                if (provider == CloudTtsProviderType.Mimo) {
+                    MimoEngineEditorSection(
+                        apiKey = editor.apiKey,
+                        baseUrl = editor.baseUrl,
+                        optionsJson = editor.optionsJson,
+                        onOptionsJsonChange = { update(editor.copy(optionsJson = it)) },
                     )
                 }
                 MediumTonalButton(

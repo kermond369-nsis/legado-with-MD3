@@ -74,7 +74,7 @@ val CloudTtsProviderType.profile: CloudTtsProviderProfile
         CloudTtsProviderType.Mimo -> CloudTtsProviderProfile(
             displayName = "Xiaomi MiMo",
             defaultModel = "mimo-v2.5-tts",
-            audioFormats = listOf("wav"),
+            audioFormats = listOf("mp3", "wav"),
         )
         CloudTtsProviderType.AzureSpeech -> CloudTtsProviderProfile(
             displayName = "Microsoft Azure Speech",
@@ -142,6 +142,12 @@ data class CloudTtsSynthesisRequest(
     val volume: Float = 1f,
     val format: String = "mp3",
     val sampleRate: Int? = null,
+    val directorInstruction: String? = null,
+    val audioTags: List<String> = emptyList(),
+    val mimoMode: String? = null,
+    val referenceAudioPath: String? = null,
+    val fallbackPresetVoice: String? = null,
+    val preferStreamingPcm: Boolean = false,
 )
 
 data class CloudTtsAudio(

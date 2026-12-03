@@ -30,9 +30,10 @@ class PrepareChapterSpeechPlanUseCase(
         analysisReasoningLevel: AiReasoningLevel = AiReasoningLevel.OFF,
         useMultiSpeaker: Boolean = true,
         policy: ContentSplitPolicy,
+        allowBlockingAi: Boolean = true,
     ): List<SpeechPlanItem> {
         if (paragraphs.isEmpty()) return emptyList()
-        val requestedMode = analysisMode
+        val requestedMode = if (allowBlockingAi) analysisMode else SpeechAnalysisMode.Rule
         val ruleVersion = ruleResolverVersion(policy)
         val resolverVersion = if (requestedMode == SpeechAnalysisMode.Rule) {
             ruleVersion

@@ -60,14 +60,16 @@ class OpenAiChatHandler : AiProtocolHandler {
         body.applyChatReasoning(request)
 
         return retryWithBackoff(maxAttempts = 3, keyRotator = keyRotator) {
+            val activeKey = keyRotator.currentKey
+            val effectiveBaseUrl = resolveOpenAiCompatibleBaseUrl(provider.baseUrl, activeKey)
             val response = request.httpClient().newCallStrResponse {
-                url(provider.baseUrl + provider.chatPath)
+                url(effectiveBaseUrl + provider.chatPath)
                 postJson(GSON.toJson(body))
                 addHeaders(
                     provider.aiRequestHeaders(
                         sessionId = request.sessionId,
                         protocolHeaders = mapOf(
-                            "Authorization" to "Bearer ${keyRotator.currentKey}",
+                            "Authorization" to "Bearer $activeKey",
                             "Content-Type" to "application/json"
                         )
                     )
@@ -114,14 +116,16 @@ class OpenAiChatHandler : AiProtocolHandler {
         // For streaming, we retry before establishing the SSE connection.
         // Once streaming starts, errors are not retried (partial output would be confusing).
         val response = retryWithBackoff(maxAttempts = 3, keyRotator = keyRotator) {
+            val activeKey = keyRotator.currentKey
+            val effectiveBaseUrl = resolveOpenAiCompatibleBaseUrl(provider.baseUrl, activeKey)
             request.httpClient().newCallResponse {
-                url(provider.baseUrl + provider.chatPath)
+                url(effectiveBaseUrl + provider.chatPath)
                 postJson(GSON.toJson(body))
                 addHeaders(
                     provider.aiRequestHeaders(
                         sessionId = request.sessionId,
                         protocolHeaders = mapOf(
-                            "Authorization" to "Bearer ${keyRotator.currentKey}",
+                            "Authorization" to "Bearer $activeKey",
                             "Content-Type" to "application/json"
                         )
                     )
@@ -172,17 +176,19 @@ class OpenAiChatHandler : AiProtocolHandler {
             "AI provider configuration incomplete: baseUrl and apiKey are required"
         }
         val keyRotator = KeyRotator(provider.apiKey)
-        val modelsUrl = provider.modelsPath?.let { provider.baseUrl + it }
-            ?: provider.modelsUrl
-            ?: (provider.baseUrl + "/models")
         return retryWithBackoff(maxAttempts = 2, keyRotator = keyRotator) {
+            val activeKey = keyRotator.currentKey
+            val effectiveBaseUrl = resolveOpenAiCompatibleBaseUrl(provider.baseUrl, activeKey)
+            val modelsUrl = provider.modelsPath?.let { effectiveBaseUrl + it }
+                ?: provider.modelsUrl?.let { resolveOpenAiCompatibleModelsUrl(it, activeKey) }
+                ?: (effectiveBaseUrl + "/models")
             val response = okHttpClient.newCallStrResponse {
                 url(modelsUrl)
                 addHeaders(
                     provider.aiRequestHeaders(
                         sessionId = null,
                         protocolHeaders = mapOf(
-                            "Authorization" to "Bearer ${keyRotator.currentKey}",
+                            "Authorization" to "Bearer $activeKey",
                             "Content-Type" to "application/json"
                         )
                     )
@@ -195,6 +201,30 @@ class OpenAiChatHandler : AiProtocolHandler {
             json?.data.toAvailableModels()
         }
     }
+}
+
+private const val MIMO_TOKEN_PLAN_BASE_URL = "https://token-plan-cn.xiaomimimo.com/v1"
+
+/**
+ * MiMo Token Plan keys (`tp-` / `ttp-`) are rejected with HTTP 401 on `api.xiaomimimo.com`.
+ * Automatically route them to the Token Plan gateway while leaving other providers untouched.
+ */
+internal fun resolveOpenAiCompatibleBaseUrl(baseUrl: String, apiKey: String): String {
+    val key = apiKey.trim()
+    val isTokenPlanKey = key.startsWith("tp-", ignoreCase = true) ||
+        key.startsWith("ttp-", ignoreCase = true)
+    if (!isTokenPlanKey) return baseUrl
+    if ("api.xiaomimimo.com" !in baseUrl.lowercase()) return baseUrl
+    return MIMO_TOKEN_PLAN_BASE_URL
+}
+
+internal fun resolveOpenAiCompatibleModelsUrl(modelsUrl: String, apiKey: String): String {
+    val key = apiKey.trim()
+    val isTokenPlanKey = key.startsWith("tp-", ignoreCase = true) ||
+        key.startsWith("ttp-", ignoreCase = true)
+    if (!isTokenPlanKey) return modelsUrl
+    if ("api.xiaomimimo.com" !in modelsUrl.lowercase()) return modelsUrl
+    return "$MIMO_TOKEN_PLAN_BASE_URL/models"
 }
 
 /**

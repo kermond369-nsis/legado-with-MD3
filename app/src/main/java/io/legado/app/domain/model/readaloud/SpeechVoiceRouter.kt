@@ -4,6 +4,7 @@ data class SpeechEngineRoute(
     val engineType: String,
     val engineId: String,
     val speakerId: String = "",
+    val emotionCatalogJson: String = "",
 )
 
 data class RoutedSpeechVoice(
@@ -44,6 +45,7 @@ object SpeechVoiceRouter {
                 engineId = defaultRoute.engineId,
                 speakerId = defaultRoute.speakerId,
                 displayName = "",
+                emotionCatalogJson = defaultRoute.emotionCatalogJson,
                 managedBy = ReadAloudVoice.MANAGED_BY_USER,
             ),
             usedFallback = true,

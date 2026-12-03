@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Refresh
@@ -63,6 +64,7 @@ import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.card.TextCard
 import io.legado.app.ui.widget.components.icon.AppIcon
 import io.legado.app.ui.widget.components.reorderAccessibility
+import io.legado.app.ui.widget.components.settingItem.TinyClickableSettingItem
 import io.legado.app.ui.widget.components.text.AnimatedTextLine
 import io.legado.app.ui.widget.components.text.AppText
 import io.legado.app.ui.widget.components.topbar.GlassMediumFlexibleTopAppBar
@@ -87,6 +89,7 @@ fun BookVoiceCastingScreen(
     onBack: () -> Unit,
     onManageCloudTts: () -> Unit,
     onOpenCharacterDetail: (String) -> Unit,
+    onOpenMimoVoiceStudio: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -147,6 +150,7 @@ fun BookVoiceCastingScreen(
                 state = state,
                 onIntent = onIntent,
                 onOpenCharacterDetail = onOpenCharacterDetail,
+                onOpenMimoVoiceStudio = onOpenMimoVoiceStudio,
                 contentPadding = paddingValues,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -159,6 +163,7 @@ private fun VoiceCastingList(
     state: BookVoiceCastingUiState,
     onIntent: (BookVoiceCastingIntent) -> Unit,
     onOpenCharacterDetail: (String) -> Unit,
+    onOpenMimoVoiceStudio: () -> Unit,
     contentPadding: PaddingValues,
     modifier: Modifier = Modifier,
 ) {
@@ -239,12 +244,22 @@ private fun VoiceCastingList(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item(key = "intro", contentType = "intro") {
-                AppText(
-                    text = stringResource(R.string.book_voice_casting_summary),
-                    style = LegadoTheme.typography.bodyMedium,
-                    color = LegadoTheme.colorScheme.onSurfaceVariant,
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.padding(bottom = 8.dp),
-                )
+                ) {
+                    AppText(
+                        text = stringResource(R.string.book_voice_casting_summary),
+                        style = LegadoTheme.typography.bodyMedium,
+                        color = LegadoTheme.colorScheme.onSurfaceVariant,
+                    )
+                    TinyClickableSettingItem(
+                        title = "MiMo AI 角色造音色与导演工坊",
+                        description = "整章 AI 导演情绪标注 · 音色白描抽卡 · voiceclone 锁盘",
+                        imageVector = Icons.Default.AutoAwesome,
+                        onClick = onOpenMimoVoiceStudio,
+                    )
+                }
             }
             items(
                 items = specialItems,

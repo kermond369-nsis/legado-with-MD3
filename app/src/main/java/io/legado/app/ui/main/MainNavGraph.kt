@@ -46,6 +46,8 @@ import io.legado.app.domain.model.BookSearchScope
 import io.legado.app.domain.model.PlaybackCapsuleSource
 import io.legado.app.domain.model.PlaybackCapsuleState
 import io.legado.app.domain.model.settings.AppUiConfiguration
+import io.legado.app.feature.readaloud.mimo.MimoVoiceStudioScreen
+import io.legado.app.feature.readaloud.mimo.MimoVoiceStudioViewModel
 import io.legado.app.feature.reader.platform.ReaderPerfTrace
 import io.legado.app.model.AudioPlay
 import io.legado.app.model.Download
@@ -1760,6 +1762,25 @@ fun MainActivity.mainEntryProvider(
             onManageCloudTts = { onNavigateToRoute(MainRouteCloudTtsEngines(route.bookUrl)) },
             onOpenCharacterDetail = { characterId ->
                 onNavigateToRoute(MainRouteBookCharacterDetail(route.bookUrl, characterId))
+            },
+            onOpenMimoVoiceStudio = {
+                onNavigateToRoute(MainRouteMimoVoiceStudio(route.bookUrl))
+            },
+        )
+    }
+
+    entry<MainRouteMimoVoiceStudio> { route ->
+        val viewModel = koinViewModel<MimoVoiceStudioViewModel>(
+            key = "MimoVoiceStudio:${route.bookUrl}",
+            parameters = { parametersOf(route.bookUrl) },
+        )
+        MimoVoiceStudioScreen(
+            state = viewModel.uiState.collectAsStateWithLifecycle().value,
+            onIntent = viewModel::onIntent,
+            effects = viewModel.effects,
+            onBack = { onNavigateBack() },
+            onOpenCloudTtsSettings = {
+                onNavigateToRoute(MainRouteCloudTtsEngines(route.bookUrl))
             },
         )
     }

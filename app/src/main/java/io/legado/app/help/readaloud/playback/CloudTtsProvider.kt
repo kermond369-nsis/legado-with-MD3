@@ -6,6 +6,7 @@ import io.legado.app.domain.model.readaloud.CloudTtsProviderType
 import io.legado.app.domain.model.readaloud.CloudTtsSynthesisRequest
 import io.legado.app.domain.model.readaloud.CloudTtsVoiceDescriptor
 import io.legado.app.help.http.okHttpClient
+import io.legado.app.help.readaloud.mimo.ErrorSanitizer
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import java.nio.ByteBuffer
@@ -16,6 +17,11 @@ internal interface CloudTtsProvider {
     val type: CloudTtsProviderType
     fun fetchVoices(engine: CloudTtsEngine): List<CloudTtsVoiceDescriptor>
     fun synthesize(engine: CloudTtsEngine, request: CloudTtsSynthesisRequest): CloudTtsAudio
+
+    suspend fun synthesizeSuspend(
+        engine: CloudTtsEngine,
+        request: CloudTtsSynthesisRequest,
+    ): CloudTtsAudio = synthesize(engine, request)
 }
 
 internal class CloudTtsProviderRegistry(
@@ -43,7 +49,7 @@ internal val cloudTtsHttpClient: OkHttpClient by lazy {
 
 internal fun Response.requireCloudTtsSuccessful(providerName: String): Response {
     if (isSuccessful) return this
-    val detail = body.string().trim().take(2_000)
+    val detail = ErrorSanitizer.sanitize(runCatching { body.string() }.getOrDefault(""), maxLen = 240)
     val suffix = detail.takeIf(String::isNotBlank)?.let { "：$it" }.orEmpty()
     error("$providerName 请求失败：HTTP $code$suffix")
 }

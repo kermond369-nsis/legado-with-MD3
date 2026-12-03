@@ -39,12 +39,14 @@ import io.legado.app.constant.IntentAction
 import io.legado.app.constant.NotificationId
 import io.legado.app.constant.PreferKey
 import io.legado.app.constant.Status
+import io.legado.app.domain.gateway.CloudTtsEngineGateway
 import io.legado.app.domain.gateway.PlaybackCapsuleGateway
 import io.legado.app.domain.gateway.ReadAloudSettingsGateway
 import io.legado.app.domain.model.AiReasoningLevel
 import io.legado.app.domain.model.PlaybackCapsuleSource
 import io.legado.app.domain.model.PlaybackTimer
 import io.legado.app.domain.model.readaloud.CanonicalSpeechParagraph
+import io.legado.app.domain.model.readaloud.CloudTtsProviderType
 import io.legado.app.domain.model.readaloud.ContentSplitPolicies
 import io.legado.app.domain.model.readaloud.ContentSplitPolicy
 import io.legado.app.domain.model.readaloud.ReadAloudPlaybackCursor
@@ -52,6 +54,7 @@ import io.legado.app.domain.model.readaloud.ReadAloudPlaybackInfo
 import io.legado.app.domain.model.readaloud.ReadAloudPlaybackQueue
 import io.legado.app.domain.model.readaloud.ReadAloudProgress
 import io.legado.app.domain.model.readaloud.ReadAloudSessionStatus
+import io.legado.app.domain.model.readaloud.ReadAloudVoice
 import io.legado.app.domain.model.readaloud.SpeechAnalysisMode
 import io.legado.app.domain.model.readaloud.SpeechPlanItem
 import io.legado.app.domain.model.readaloud.SpeechVoiceSelection
@@ -71,6 +74,8 @@ import io.legado.app.help.glide.ImageLoader
 import io.legado.app.help.readaloud.cast.CastSpeechOverlay
 import io.legado.app.help.readaloud.cast.RegexCastRuleStore
 import io.legado.app.help.readaloud.cast.RegexCastSplitter
+import io.legado.app.help.readaloud.director.MimoBackgroundDirectorScheduler
+import io.legado.app.help.readaloud.mimo.MimoTtsOptions
 import io.legado.app.lib.permission.Permissions
 import io.legado.app.lib.permission.PermissionsCompat
 import io.legado.app.model.ReadAloud
@@ -243,7 +248,7 @@ abstract class BaseReadAloudService : BaseService(),
         ReadAloudPhoneStateListener()
     }
     internal var contentList = emptyList<String>()
-    private var contentChapterPositions = emptyList<Int?>()
+    internal var contentChapterPositions = emptyList<Int?>()
     /** Canonical, character-aware plan for the current chapter. Playback adoption is incremental. */
     internal var speechPlan = emptyList<SpeechPlanItem>()
     internal var playbackQueue = ReadAloudPlaybackQueue.Empty
@@ -289,6 +294,8 @@ abstract class BaseReadAloudService : BaseService(),
     var pageChanged = false
     private var toLast = false
     var paragraphStartPos = 0
+    @Volatile
+    private var mimoDirectorActiveForChapter: Boolean = false
 
     /** 当前朗读段在章节语义文本中的绝对起始位置；页内切段不引入换行符，进度必须以它为准 */
     protected fun paragraphChapterPositionAt(index: Int): Int? =
@@ -658,6 +665,17 @@ abstract class BaseReadAloudService : BaseService(),
         }.getOrDefault(ReadAloudPlaybackQueue.Empty)
     }
 
+    private suspend fun isMimoDirectorModeActive(): Boolean {
+        if (ReadAloud.coordinatorDefaultEngineType != ReadAloudVoice.ENGINE_CLOUD) return false
+        val engineId = ReadAloud.coordinatorDefaultEngineId
+        if (engineId.isBlank()) return false
+        val engine = runCatching {
+            get<CloudTtsEngineGateway>(CloudTtsEngineGateway::class.java).get(engineId)
+        }.getOrNull() ?: return false
+        if (engine.provider != CloudTtsProviderType.Mimo || !engine.enabled) return false
+        return MimoTtsOptions.parse(engine.optionsJson).directorModeEnabled
+    }
+
     protected suspend fun buildSpeechPlan(
         bookUrl: String,
         chapterIndex: Int,
@@ -673,7 +691,9 @@ abstract class BaseReadAloudService : BaseService(),
         // 才能只换命中那几个字的声音，所以这本书只要有生效的正则角色就照样生成计划
         // （所有段用默认音色）。生效判定在 RegexCastRuleStore.hasRulesFor。
         val regexOn = runCatching { RegexCastRuleStore.hasRulesFor(bookUrl) }.getOrDefault(false)
-        if (!multiSpeakerOn && !regexOn) return emptyList()
+        val mimoDirectorActive = isMimoDirectorModeActive()
+        mimoDirectorActiveForChapter = mimoDirectorActive
+        if (!multiSpeakerOn && !regexOn && !mimoDirectorActive) return emptyList()
         val prepareSpeechPlan: PrepareChapterSpeechPlanUseCase =
             get(PrepareChapterSpeechPlanUseCase::class.java)
         val plan = runCatching {
@@ -692,10 +712,31 @@ abstract class BaseReadAloudService : BaseService(),
                 ),
                 useMultiSpeaker = multiSpeakerOn,
                 policy = splitPolicy,
+                allowBlockingAi = !mimoDirectorActive,
             )
         }.onFailure {
             AppLog.put("生成多角色朗读计划失败，使用原朗读方式\n${it.localizedMessage}", it)
         }.getOrDefault(emptyList())
+        if (mimoDirectorActive) {
+            val book = bookSession.book
+            val chapter = bookSession.input?.chapter
+            if (book != null && chapter != null && chapter.index == chapterIndex) {
+                runCatching {
+                    get<MimoBackgroundDirectorScheduler>(MimoBackgroundDirectorScheduler::class.java)
+                        .scheduleCurrentChapter(
+                            book = book,
+                            chapter = chapter,
+                            paragraphs = paragraphs,
+                            splitPolicy = splitPolicy,
+                        )
+                }.onFailure {
+                    AppLog.put("调度 MiMo AI 导演分析失败: ${it.localizedMessage}", it)
+                }
+            }
+            // MiMo 导演模式走管线 A + 导演 Sidecar：绕过管线 B CastSpeechOverlay 防止抹杀角色与导演标注，
+            // 仍按同一口径剔除无可发音字符的空白/纯符号单元。
+            return CastSpeechOverlay.dropSilentUnits(plan).first
+        }
         // 覆盖层要读分配表、角色库、声音池，任何一次查询出错都不能把整章的朗读准备带走：
         // 这里的调用方是 `newReadAloud`，它外层是 `execute{}.onError{ pauseReadAloud() }`，
         // 抛出会停在章末（切下一章时最明显），所以降级成「这一章不做多角色覆盖」继续念。
@@ -875,6 +916,23 @@ abstract class BaseReadAloudService : BaseService(),
             refreshMediaSessionPlaybackState()
         }
         updateReadAloudProgressSnapshot(progress)
+        if (mimoDirectorActiveForChapter && chapter != null && current.book != null) {
+            val chapterLength = chapter.chapterLength
+            if (chapterLength > 0 && chapter.chapterIndex >= 0) {
+                val ratio = chapterPosition.toFloat() / chapterLength.toFloat()
+                if (ratio >= MimoBackgroundDirectorScheduler.PRE_ANALYZE_PROGRESS_THRESHOLD) {
+                    runCatching {
+                        get<MimoBackgroundDirectorScheduler>(MimoBackgroundDirectorScheduler::class.java)
+                            .onChapterProgress(
+                                book = current.book,
+                                currentChapterIndex = chapter.chapterIndex,
+                                progressRatio = ratio,
+                                splitPolicy = contentSplitPolicy(),
+                            )
+                    }
+                }
+            }
+        }
         // 未绑定书籍时保留本地媒体状态更新，只有归属完整的进度才能进入阅读器。
         if (event != null) postEvent(EventBus.TTS_PROGRESS, event)
     }

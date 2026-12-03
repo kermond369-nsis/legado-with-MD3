@@ -252,6 +252,13 @@ data class MainRouteBookVoiceCasting(
 ) : MainRoute
 
 @Serializable
+data class MainRouteMimoVoiceStudio(
+    val bookUrl: String,
+) : MainRoute
+
+typealias MimoVoiceStudioRoute = MainRouteMimoVoiceStudio
+
+@Serializable
 data class MainRouteCloudTtsEngines(val bookUrl: String? = null) : MainRoute
 
 @Serializable

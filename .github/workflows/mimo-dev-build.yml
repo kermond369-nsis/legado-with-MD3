@@ -69,6 +69,17 @@ jobs:
             --tests "*Mimo*"
             --tests "*CloudTts*"
             --tests "io.legado.app.ui.book.readaloud.cloudtts.*"
+            --tests "*MimoCloudTtsProviderTest*"
+            --tests "*SpeechVoiceRouterTest*"
+            --tests "*CloudTtsVoiceConfigTest*"
+            --tests "*HttpReadAloudParagraphResumeTest*"
+            --tests "*DeepSeekReasoningRequestTest*"
+            --tests "*MainNavRouteRegistryTest*"
+            --tests "*ReadBookDomainSplitBoundaryTest*"
+            --tests "*CloudTts*ContractTest*"
+            --tests "*MenuTriggerShapeContractTest*"
+            --tests "*SettingItemAnchorContractTest*"
+            --tests "*SheetActionMenuContractTest*"
           )
 
           if has_tests_in_pkg 'io\.legado\.app\.help\.readaloud\.mimo'; then
@@ -77,8 +88,8 @@ jobs:
           if has_tests_in_pkg 'io\.legado\.app\.help\.readaloud\.director'; then
             TEST_FILTERS+=(--tests "io.legado.app.help.readaloud.director.*")
           fi
-          if has_tests_in_pkg 'io\.legado\.app\.ui\.book\.readaloud\.mimo'; then
-            TEST_FILTERS+=(--tests "io.legado.app.ui.book.readaloud.mimo.*")
+          if has_tests_in_pkg 'io\.legado\.app\.feature\.readaloud\.mimo'; then
+            TEST_FILTERS+=(--tests "io.legado.app.feature.readaloud.mimo.*")
           fi
           if has_tests_in_pkg 'io\.legado\.app\.help\.readaloud\.director' || grep -rlE 'class\s+.*Director.*Test' app/src/test >/dev/null 2>&1; then
             TEST_FILTERS+=(--tests "*Director*")

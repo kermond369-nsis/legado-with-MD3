@@ -34,9 +34,33 @@ internal fun AiGenerateRequest.deepSeekReasoningParameters(): Map<String, Any?>?
     }
 }
 
+/**
+ * Xiaomi MiMo models (e.g. `mimo-v2.6-flash`, `mimo-v2.6-pro`) enable thinking by default on
+ * Token Plan / pay-as-you-go gateways. For strict JSON and low-latency tasks (`OFF`), explicitly
+ * sending `{"thinking":{"type":"disabled"}}` is required regardless of imported capability flags.
+ */
+internal fun AiGenerateRequest.mimoReasoningParameters(): Map<String, Any?>? {
+    val provider = model.provider
+    val providerId = provider.id.lowercase()
+    val baseUrl = provider.baseUrl.lowercase()
+    val normalizedModelId = model.modelId.lowercase().substringAfterLast('/')
+    val isMiMo = providerId == "xiaomi_mimo" ||
+        providerId == "xiaomi_mimo_anthropic" ||
+        "xiaomimimo.com" in baseUrl ||
+        normalizedModelId.startsWith("mimo-")
+    if (!isMiMo) return null
+    if (provider.protocol !in setOf(AiProtocol.OPENAI_CHAT_COMPLETIONS, AiProtocol.ANTHROPIC_MESSAGES)) return null
+    val level = params.reasoningLevel
+    if (level == AiReasoningLevel.AUTO) return emptyMap()
+    return mapOf(
+        "thinking" to mapOf("type" to if (level == AiReasoningLevel.OFF) "disabled" else "enabled")
+    )
+}
+
 /** Shared by streaming and non-streaming request construction. */
 internal fun MutableMap<String, Any?>.applyChatReasoning(request: AiGenerateRequest) {
     request.deepSeekReasoningParameters()?.let { putAll(it); return }
+    request.mimoReasoningParameters()?.let { putAll(it); return }
     if (hasReasoningCapability(request.model.capabilities)) {
         request.params.reasoningLevel.effortFor(request.model.provider)?.let { this["reasoning_effort"] = it }
     }
@@ -55,6 +79,11 @@ internal fun MutableMap<String, Any?>.applyResponsesReasoning(request: AiGenerat
 
 internal fun MutableMap<String, Any?>.applyAnthropicReasoning(request: AiGenerateRequest) {
     request.deepSeekReasoningParameters()?.let {
+        putAll(it)
+        if (request.params.reasoningLevel == AiReasoningLevel.OFF) request.params.temperature?.let { value -> this["temperature"] = value }
+        return
+    }
+    request.mimoReasoningParameters()?.let {
         putAll(it)
         if (request.params.reasoningLevel == AiReasoningLevel.OFF) request.params.temperature?.let { value -> this["temperature"] = value }
         return
