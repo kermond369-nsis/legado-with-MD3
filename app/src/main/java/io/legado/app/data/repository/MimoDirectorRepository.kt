@@ -293,9 +293,19 @@ class MimoDirectorRepository(
         private const val MAX_CACHED_SCRIPTS = 32
         private const val MAX_CACHED_BOOKS = 16
 
-        internal fun sha256Hex(value: String): String = MessageDigest.getInstance("SHA-256")
-            .digest(value.toByteArray(StandardCharsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+        private const val HEX_CHARS = "0123456789abcdef"
+
+        internal fun sha256Hex(value: String): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(value.toByteArray(StandardCharsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2)
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                sb.append(HEX_CHARS[v ushr 4])
+                sb.append(HEX_CHARS[v and 0x0F])
+            }
+            return sb.toString()
+        }
 
         /**
          * 为播放单元 `[chapterStart, chapterEnd)` 匹配最佳导演标注：

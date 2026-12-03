@@ -1,10 +1,12 @@
 package io.legado.app.domain.model.readaloud
 
+import androidx.annotation.Keep
 import com.google.gson.annotations.SerializedName
 
 /**
  * `traitsJson` 的落盘结构；键名写死在 [SerializedName]，否则 R8 改名后跨版本读不回来。
  */
+@Keep
 data class CloudTtsVoiceConfig(
     @SerializedName("locale") val locale: String = "",
     @SerializedName("style") val style: String = "",

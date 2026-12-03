@@ -60,6 +60,7 @@ import io.legado.app.help.readaloud.segment.AiSpeechAtomizer
 import io.legado.app.help.readaloud.segment.RuleBasedSpeechSegmenter
 import io.legado.app.utils.GSON
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -123,7 +124,13 @@ class MimoChapterDirectorUseCase internal constructor(
         chapterLoader = { book, chapter, splitPolicy ->
             loadCachedChapterContext(book, chapter, splitPolicy, readSettingsGateway)
         },
-        autoDesignScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        autoDesignScope = CoroutineScope(
+            SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+                val detail = runCatching { ErrorSanitizer.sanitize(throwable.message ?: throwable.javaClass.simpleName) }
+                    .getOrNull().orEmpty().ifBlank { "自动造音色后台异常" }
+                runCatching { AppLog.put("MiMo 自动造音色协程异常: $detail", throwable) }
+            },
+        ),
     )
 
     data class OpeningScanResult(
@@ -145,6 +152,7 @@ class MimoChapterDirectorUseCase internal constructor(
         chapterIndex: Int,
         splitPolicy: ContentSplitPolicy = ContentSplitPolicies.Paragraph,
         forceReanalyze: Boolean = true,
+        preferredMimoEngineId: String? = null,
     ): Result<ChapterDirectorScript> = runCatching {
         val chapters = chapterListProvider(book.bookUrl)
         val target = chapters.firstOrNull { it.index == chapterIndex }
@@ -154,6 +162,7 @@ class MimoChapterDirectorUseCase internal constructor(
             chapter = target,
             splitPolicy = splitPolicy,
             forceReanalyze = forceReanalyze,
+            preferredMimoEngineId = preferredMimoEngineId,
         ).getOrThrow()
     }.onFailure { if (it is CancellationException) throw it }
 
@@ -163,6 +172,7 @@ class MimoChapterDirectorUseCase internal constructor(
         paragraphs: List<CanonicalSpeechParagraph>? = null,
         splitPolicy: ContentSplitPolicy = ContentSplitPolicies.Paragraph,
         forceReanalyze: Boolean = false,
+        preferredMimoEngineId: String? = null,
     ): Result<ChapterDirectorScript> = runCatching {
         val loaded = if (!paragraphs.isNullOrEmpty()) {
             val neighbors = loadNeighborSnippets(book, chapter.index)
@@ -195,6 +205,7 @@ class MimoChapterDirectorUseCase internal constructor(
             splitPolicy = splitPolicy,
             forceReanalyze = forceReanalyze,
             triggerAutoVoiceDesign = true,
+            preferredMimoEngineId = preferredMimoEngineId,
         ).getOrThrow()
     }.onFailure { if (it is CancellationException) throw it }
 
@@ -208,6 +219,7 @@ class MimoChapterDirectorUseCase internal constructor(
         splitPolicy: ContentSplitPolicy = ContentSplitPolicies.Paragraph,
         forceReanalyze: Boolean = false,
         triggerAutoVoiceDesign: Boolean = true,
+        preferredMimoEngineId: String? = null,
     ): Result<ChapterDirectorScript> = runCatching {
         require(bookUrl.isNotBlank()) { "bookUrl 不能为空" }
         val nonEmptyParagraphs = paragraphs.filter { it.text.isNotEmpty() }
@@ -224,8 +236,12 @@ class MimoChapterDirectorUseCase internal constructor(
         }
         val isFirstAnalysisForContent = existingScript == null || existingScript.contentHash != contentHash
 
-        val modelConfig = resolveDirectorModel()
-            ?: error("未配置可用的 AI 文本模型或 MiMo 云 TTS Key")
+        val modelCandidates = resolveDirectorModels(preferredMimoEngineId)
+        if (modelCandidates.isEmpty()) {
+            error("未配置可用的 AI 文本模型或 MiMo 云 TTS Key")
+        }
+        var activeModel = modelCandidates.first()
+        var fallbackModel = modelCandidates.getOrNull(1)
 
         val atoms = nonEmptyParagraphs.flatMap(AiSpeechAtomizer::atomize)
         require(atoms.isNotEmpty()) { "章节无可用朗读原子" }
@@ -242,39 +258,27 @@ class MimoChapterDirectorUseCase internal constructor(
         val discoveredRawCharacters = mutableListOf<RawAiCharacter>()
 
         for ((chunkIdx, chunk) in atomChunks.withIndex()) {
-            val userPayload = buildChunkPromptPayload(
-                chapterTitle = chapterTitle,
+            val chunkResult = analyzeChunkWithResilience(
+                chunk = chunk,
                 chunkIndex = chunkIdx,
                 totalChunks = atomChunks.size,
+                chapterTitle = chapterTitle,
                 knownRecords = knownRecords,
                 knownProfiles = knownProfiles,
                 castMemory = castMemory,
                 prevTailContext = if (chunkIdx == 0) prevTailContext.takeLast(NEIGHBOR_CONTEXT_CHARS) else "",
                 nextHeadContext = if (chunkIdx == atomChunks.lastIndex) nextHeadContext.take(NEIGHBOR_CONTEXT_CHARS) else "",
-                atoms = chunk,
-            )
-            val response = aiTextGateway.generate(
-                AiGenerateRequest(
-                    model = modelConfig,
-                    messages = listOf(
-                        AiMessage(AiMessageRole.SYSTEM, DIRECTOR_SYSTEM_PROMPT),
-                        AiMessage(AiMessageRole.USER, userPayload),
-                    ),
-                    params = AiGenerationParams(
-                        temperature = 0.1f,
-                        reasoningLevel = AiReasoningLevel.OFF,
-                    ),
-                    timeoutMillis = LLM_TIMEOUT_MS,
-                ),
-            ).getOrThrow()
-
-            val parsed = parseDirectorJson(response.text)
-            discoveredRawCharacters += parsed.characters
-            allResolvedSpans += validateAndRepairChunk(
-                atoms = chunk,
                 paragraphsByIndex = paragraphsByIndex,
-                rawSegments = parsed.segments,
+                primaryModel = activeModel,
+                fallbackModel = fallbackModel,
+                allowSubChunkSplit = true,
             )
+            activeModel = chunkResult.usedModel
+            if (activeModel == fallbackModel) {
+                fallbackModel = null
+            }
+            discoveredRawCharacters += chunkResult.characters
+            allResolvedSpans += chunkResult.spans
         }
 
         val sortedSpans = allResolvedSpans.sortedWith(
@@ -317,7 +321,7 @@ class MimoChapterDirectorUseCase internal constructor(
             contentHash = contentHash,
             annotations = finalAnnotations,
             generatedAtMs = now,
-            modelId = modelConfig.modelId,
+            modelId = activeModel.modelId,
         )
 
         syncPipelineAChapterSpeech(
@@ -385,15 +389,183 @@ class MimoChapterDirectorUseCase internal constructor(
         )
     }.onFailure { if (it is CancellationException) throw it }
 
-    private suspend fun resolveDirectorModel(): AiModelConfig? {
-        aiProfileGateway.getTaskPreset(AiTaskType.ANALYZE_SPEECH)?.model
-            ?.takeIf { it.provider.apiKey.isNotBlank() && it.modelId.isNotBlank() }
-            ?.let { return it }
-        aiProfileGateway.getTaskPreset(AiTaskType.CHAT)?.model
-            ?.takeIf { it.provider.apiKey.isNotBlank() && it.modelId.isNotBlank() }
-            ?.let { return it }
+    private data class ChunkAnalysisOutcome(
+        val usedModel: AiModelConfig,
+        val characters: List<RawAiCharacter>,
+        val spans: List<ResolvedAtomSpan>,
+    )
 
-        val mimoEngine = cloudTtsEngineGateway.getAll()
+    private suspend fun analyzeChunkWithResilience(
+        chunk: List<AiSpeechAtom>,
+        chunkIndex: Int,
+        totalChunks: Int,
+        chapterTitle: String,
+        knownRecords: List<CharacterVoiceDesignRecord>,
+        knownProfiles: List<BookCharacterProfile>,
+        castMemory: String,
+        prevTailContext: String,
+        nextHeadContext: String,
+        paragraphsByIndex: Map<Int, CanonicalSpeechParagraph>,
+        primaryModel: AiModelConfig,
+        fallbackModel: AiModelConfig?,
+        allowSubChunkSplit: Boolean,
+    ): ChunkAnalysisOutcome {
+        val userPayload = buildChunkPromptPayload(
+            chapterTitle = chapterTitle,
+            chunkIndex = chunkIndex,
+            totalChunks = totalChunks,
+            knownRecords = knownRecords,
+            knownProfiles = knownProfiles,
+            castMemory = castMemory,
+            prevTailContext = prevTailContext,
+            nextHeadContext = nextHeadContext,
+            atoms = chunk,
+        )
+
+        var usedModel = primaryModel
+        val responseText = try {
+            requestDirectorCompletion(usedModel, userPayload)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (primaryError: Throwable) {
+            if (fallbackModel != null) {
+                val sanitized = runCatching { ErrorSanitizer.sanitize(primaryError.message) }.getOrNull().orEmpty()
+                runCatching {
+                    AppLog.put("MiMo 导演主文本模型失败，自动回落借用 MiMo Key (${fallbackModel.modelId}): $sanitized", primaryError)
+                }
+                usedModel = fallbackModel
+                requestDirectorCompletion(usedModel, userPayload)
+            } else {
+                throw primaryError
+            }
+        }
+
+        val parsed = runCatching { parseDirectorJson(responseText) }
+        if (parsed.isSuccess) {
+            val result = parsed.getOrThrow()
+            return ChunkAnalysisOutcome(
+                usedModel = usedModel,
+                characters = result.characters,
+                spans = validateAndRepairChunk(
+                    atoms = chunk,
+                    paragraphsByIndex = paragraphsByIndex,
+                    rawSegments = result.segments,
+                ),
+            )
+        }
+
+        // 若单块输出仍因长度或格式导致解析失败且包含多段，按段拆半重试一次
+        val distinctParagraphs = chunk.map(AiSpeechAtom::paragraphIndex).distinct()
+        if (allowSubChunkSplit && distinctParagraphs.size > 1) {
+            val splitPoint = distinctParagraphs.size / 2
+            val firstParagraphSet = distinctParagraphs.take(splitPoint).toHashSet()
+            val leftChunk = chunk.filter { it.paragraphIndex in firstParagraphSet }
+            val rightChunk = chunk.filter { it.paragraphIndex !in firstParagraphSet }
+            if (leftChunk.isNotEmpty() && rightChunk.isNotEmpty()) {
+                val leftOutcome = analyzeChunkWithResilience(
+                    chunk = leftChunk,
+                    chunkIndex = chunkIndex,
+                    totalChunks = totalChunks,
+                    chapterTitle = chapterTitle,
+                    knownRecords = knownRecords,
+                    knownProfiles = knownProfiles,
+                    castMemory = castMemory,
+                    prevTailContext = prevTailContext,
+                    nextHeadContext = "",
+                    paragraphsByIndex = paragraphsByIndex,
+                    primaryModel = usedModel,
+                    fallbackModel = null,
+                    allowSubChunkSplit = false,
+                )
+                val rightOutcome = analyzeChunkWithResilience(
+                    chunk = rightChunk,
+                    chunkIndex = chunkIndex,
+                    totalChunks = totalChunks,
+                    chapterTitle = chapterTitle,
+                    knownRecords = knownRecords,
+                    knownProfiles = knownProfiles,
+                    castMemory = castMemory,
+                    prevTailContext = "",
+                    nextHeadContext = nextHeadContext,
+                    paragraphsByIndex = paragraphsByIndex,
+                    primaryModel = leftOutcome.usedModel,
+                    fallbackModel = null,
+                    allowSubChunkSplit = false,
+                )
+                return ChunkAnalysisOutcome(
+                    usedModel = rightOutcome.usedModel,
+                    characters = leftOutcome.characters + rightOutcome.characters,
+                    spans = leftOutcome.spans + rightOutcome.spans,
+                )
+            }
+        }
+
+        throw parsed.exceptionOrNull() ?: IllegalStateException("AI 导演返回内容不含有效 JSON 对象")
+    }
+
+    private suspend fun requestDirectorCompletion(
+        model: AiModelConfig,
+        userPayload: String,
+    ): String = aiTextGateway.generate(
+        AiGenerateRequest(
+            model = model,
+            messages = listOf(
+                AiMessage(AiMessageRole.SYSTEM, DIRECTOR_SYSTEM_PROMPT),
+                AiMessage(AiMessageRole.USER, userPayload),
+            ),
+            params = AiGenerationParams(
+                temperature = 0.1f,
+                maxOutputTokens = LLM_MAX_OUTPUT_TOKENS,
+                reasoningLevel = AiReasoningLevel.OFF,
+            ),
+            timeoutMillis = LLM_TIMEOUT_MS,
+        ),
+    ).getOrThrow().text
+
+    private suspend fun resolveDirectorModels(preferredMimoEngineId: String? = null): List<AiModelConfig> {
+        val candidates = mutableListOf<AiModelConfig>()
+        val configured = aiProfileGateway.getTaskPreset(AiTaskType.ANALYZE_SPEECH)?.model
+            ?.takeIf {
+                it.provider.baseUrl.isNotBlank() &&
+                    it.provider.apiKey.isNotBlank() &&
+                    it.modelId.isNotBlank()
+            }
+            ?: aiProfileGateway.getTaskPreset(AiTaskType.CHAT)?.model
+                ?.takeIf {
+                    it.provider.baseUrl.isNotBlank() &&
+                        it.provider.apiKey.isNotBlank() &&
+                        it.modelId.isNotBlank()
+                }
+        if (configured != null) {
+            candidates += configured
+        }
+
+        val borrowed = resolveBorrowedMimoModel(
+            preferredMimoEngineId = preferredMimoEngineId,
+            throwOnMismatch = candidates.isEmpty(),
+        )
+        if (borrowed != null) {
+            val duplicate = candidates.any {
+                it.provider.baseUrl.trimEnd('/').equals(borrowed.provider.baseUrl.trimEnd('/'), ignoreCase = true) &&
+                    it.provider.apiKey.trim() == borrowed.provider.apiKey.trim() &&
+                    it.modelId.equals(borrowed.modelId, ignoreCase = true)
+            }
+            if (!duplicate) {
+                candidates += borrowed
+            }
+        }
+        return candidates
+    }
+
+    private suspend fun resolveBorrowedMimoModel(
+        preferredMimoEngineId: String?,
+        throwOnMismatch: Boolean,
+    ): AiModelConfig? {
+        val preferred = preferredMimoEngineId?.takeIf { it.isNotBlank() }?.let { id ->
+            cloudTtsEngineGateway.get(id)
+                ?.takeIf { it.provider == CloudTtsProviderType.Mimo && it.apiKey.isNotBlank() }
+        }
+        val mimoEngine = preferred ?: cloudTtsEngineGateway.getAll()
             .filter { it.provider == CloudTtsProviderType.Mimo && it.apiKey.isNotBlank() }
             .let { list -> list.firstOrNull { it.enabled } ?: list.firstOrNull() }
             ?: return null
@@ -404,7 +576,8 @@ class MimoChapterDirectorUseCase internal constructor(
             keyKindOption = options.resolvedKeyKind,
         )
         if (endpoint.mismatchError != null) {
-            error(endpoint.mismatchError)
+            if (throwOnMismatch) error(endpoint.mismatchError)
+            return null
         }
         return AiModelConfig(
             id = "mimo-director-borrowed:${mimoEngine.id}",
@@ -420,6 +593,7 @@ class MimoChapterDirectorUseCase internal constructor(
             capabilities = setOf(AiCapability.REASONING, AiCapability.STREAMING),
             defaultParams = AiGenerationParams(
                 temperature = 0.1f,
+                maxOutputTokens = LLM_MAX_OUTPUT_TOKENS,
                 reasoningLevel = AiReasoningLevel.OFF,
             ),
         )
@@ -704,10 +878,10 @@ class MimoChapterDirectorUseCase internal constructor(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Throwable) {
-                    AppLog.put(
-                        "MiMo 自动造音色失败(${record.characterName}): ${ErrorSanitizer.sanitize(error.message)}",
-                        error,
-                    )
+                    val detail = runCatching { ErrorSanitizer.sanitize(error.message) }.getOrNull().orEmpty()
+                    runCatching {
+                        AppLog.put("MiMo 自动造音色失败(${record.characterName}): $detail", error)
+                    }
                 }
             }
         }
@@ -727,17 +901,15 @@ class MimoChapterDirectorUseCase internal constructor(
         prevTail to nextHead
     }
 
-    private fun readCachedPlainText(book: Book, chapter: BookChapter): String? {
-        if (!book.isLocal && !BookHelp.hasContent(book, chapter)) return null
-        val raw = BookHelp.getContent(book, chapter) ?: return null
-        if (raw.isBlank()) return null
-        return runCatching {
-            ContentProcessor.get(book.name, book.origin)
-                .getContent(book, chapter, raw, includeTitle = false)
-                .textList
-                .joinToString("\n")
-        }.getOrNull()
-    }
+    private fun readCachedPlainText(book: Book, chapter: BookChapter): String? = runCatching {
+        if (!book.isLocal && !BookHelp.hasContent(book, chapter)) return@runCatching null
+        val raw = BookHelp.getContent(book, chapter) ?: return@runCatching null
+        if (raw.isBlank()) return@runCatching null
+        ContentProcessor.get(book.name, book.origin)
+            .getContent(book, chapter, raw, includeTitle = false)
+            .textList
+            .joinToString("\n")
+    }.onFailure { if (it is CancellationException) throw it }.getOrNull()
 
     internal data class RawAiCharacter(
         val name: String,
@@ -780,14 +952,16 @@ class MimoChapterDirectorUseCase internal constructor(
 
     companion object {
         private const val NARRATOR_SPEAKER = "旁白"
-        private const val MAX_CHUNK_CHARS = 5_500
+        internal const val MAX_CHUNK_CHARS = 2_400
         private const val MAX_CAST_MEMORY_CHARS = 1_500
         private const val NEIGHBOR_CONTEXT_CHARS = 800
         private const val MAX_ALIASES = 6
         private const val DEFAULT_SCAN_CHAPTERS = 3
         private const val MAX_SCAN_CHAPTERS = 10
         private const val MAX_AUTO_DESIGNS_PER_CHAPTER = 3
-        private const val LLM_TIMEOUT_MS = 35_000L
+        internal const val LLM_TIMEOUT_MS = 90_000L
+        internal const val LLM_MAX_OUTPUT_TOKENS = 8_192
+        internal val WHITESPACE_REGEX = Regex("""\s+""")
 
         private val QUOTE_PAIRS = mapOf(
             '“' to '”',
@@ -802,7 +976,7 @@ class MimoChapterDirectorUseCase internal constructor(
 你是中文有声书剧本导演。请为给定小说章节的不可变文本原子(atoms)标注说话人、表演导演指令与可选音效标签，并提取本章出场人物的音色白描。
 严格规则：
 1. 仅输出一个合法 JSON 对象，禁止 Markdown 代码块围栏与额外解释。
-2. 绝对禁止改写、删减、发明原文文字！每个输出 segment 只能通过 atomIds 引用输入 atoms，必须按输入顺序覆盖每一个 atom 且不重复、不跨段落。
+2. 绝对禁止改写、删减、发明原文文字！每个输出 segment 只能通过 atomIds 引用输入 atoms，必须按输入顺序覆盖每一个 atom 且不重复、不跨段落。同一段落中连续的同说话人旁白或对白原子请尽量合并到同一个 segment 的 atomIds 数组中以保持 JSON 紧凑。
 3. 严禁将引号内对白与引号外提示语/旁白合并到同一个 segment！例如「张三冷笑道：」和「“你逃不掉的。”」必须分成两个 segment。
 4. 平淡无情绪起伏的普通旁白，director 请留空字符串 ""（不要硬写情绪指导）。
 5. director 与 voiceDesignPrompt 中严禁出现任何语速词（如“语速加快/放慢/慢速/快速”），只描述音色质感、年龄性别、语气与情绪。
@@ -936,66 +1110,241 @@ class MimoChapterDirectorUseCase internal constructor(
             return result
         }
 
+        internal fun stripThinkingBlocks(rawText: String): String {
+            var text = rawText
+            while (true) {
+                val openIdx = text.indexOf("<think>", ignoreCase = true)
+                if (openIdx < 0) break
+                val closeIdx = text.indexOf("</think>", startIndex = openIdx + 7, ignoreCase = true)
+                text = if (closeIdx >= 0) {
+                    text.removeRange(openIdx, closeIdx + 8)
+                } else {
+                    // 未闭合的思考标签：尝试从首个 JSON 对象起保留，避免丢失正文 JSON
+                    val jsonStart = text.indexOf('{', startIndex = openIdx + 7)
+                    if (jsonStart >= 0) text.substring(jsonStart) else text.substring(0, openIdx)
+                }
+            }
+            return text.trim()
+        }
+
         internal fun stripCodeFences(rawText: String): String {
-            var cleaned = rawText.trim()
-            if (cleaned.startsWith("```")) {
-                cleaned = cleaned.substringAfter('\n', cleaned.removePrefix("```"))
+            val trimmed = rawText.trim()
+            val fenceStart = trimmed.indexOf("```")
+            if (fenceStart >= 0) {
+                val afterOpen = trimmed.indexOf('\n', startIndex = fenceStart + 3)
+                val bodyStart = if (afterOpen >= 0) afterOpen + 1 else fenceStart + 3
+                val fenceEnd = trimmed.indexOf("```", startIndex = bodyStart)
+                val inner = if (fenceEnd > bodyStart) {
+                    trimmed.substring(bodyStart, fenceEnd).trim()
+                } else {
+                    trimmed.substring(bodyStart).trim()
+                }
+                if (inner.contains('{')) {
+                    return inner
+                }
             }
-            if (cleaned.endsWith("```")) {
-                cleaned = cleaned.removeSuffix("```")
+            return trimmed
+        }
+
+        internal fun stripTrailingCommas(jsonText: String): String {
+            val out = StringBuilder(jsonText.length)
+            var inString = false
+            var escaped = false
+            var i = 0
+            while (i < jsonText.length) {
+                val ch = jsonText[i]
+                if (inString) {
+                    out.append(ch)
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                    i++
+                    continue
+                }
+                if (ch == '"') {
+                    inString = true
+                    out.append(ch)
+                    i++
+                    continue
+                }
+                if (ch == ',') {
+                    var look = i + 1
+                    while (look < jsonText.length && jsonText[look].isWhitespace()) {
+                        look++
+                    }
+                    if (look < jsonText.length && (jsonText[look] == '}' || jsonText[look] == ']')) {
+                        i++
+                        continue
+                    }
+                }
+                out.append(ch)
+                i++
             }
-            return cleaned.trim()
+            return out.toString()
+        }
+
+        private fun parseJsonObjectSafe(candidate: String): JsonObject? = runCatching {
+            val element = JsonParser.parseString(stripTrailingCommas(candidate))
+            if (element.isJsonObject) element.asJsonObject else null
+        }.getOrNull()
+
+        private fun extractFirstBalancedObject(text: String, fromIndex: Int = 0): String? {
+            val start = text.indexOf('{', startIndex = fromIndex)
+            if (start < 0) return null
+            var depth = 0
+            var inString = false
+            var escaped = false
+            for (i in start until text.length) {
+                val ch = text[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+                when (ch) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return text.substring(start, i + 1)
+                        }
+                    }
+                }
+            }
+            return null
+        }
+
+        private fun extractArrayMemberObjects(text: String, keyName: String): List<JsonObject> {
+            val keyToken = "\"$keyName\""
+            val keyIdx = text.indexOf(keyToken)
+            if (keyIdx < 0) return emptyList()
+            val arrayStart = text.indexOf('[', startIndex = keyIdx + keyToken.length)
+            if (arrayStart < 0) return emptyList()
+
+            val objects = mutableListOf<JsonObject>()
+            var inString = false
+            var escaped = false
+            var arrayDepth = 0
+            var objDepth = 0
+            var objStart = -1
+            for (i in arrayStart until text.length) {
+                val ch = text[i]
+                if (inString) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                    continue
+                }
+                when (ch) {
+                    '"' -> inString = true
+                    '[' -> if (objDepth == 0) arrayDepth++
+                    ']' -> if (objDepth == 0) {
+                        arrayDepth--
+                        if (arrayDepth <= 0) break
+                    }
+                    '{' -> {
+                        if (objDepth == 0) objStart = i
+                        objDepth++
+                    }
+                    '}' -> if (objDepth > 0) {
+                        objDepth--
+                        if (objDepth == 0 && objStart >= 0) {
+                            val slice = text.substring(objStart, i + 1)
+                            parseJsonObjectSafe(slice)?.let { objects += it }
+                            objStart = -1
+                        }
+                    }
+                }
+            }
+            return objects
+        }
+
+        private fun salvageTruncatedDirectorJson(text: String): ParsedDirectorResponse? {
+            val segmentObjects = extractArrayMemberObjects(text, "segments")
+            if (segmentObjects.isEmpty()) return null
+            val characterObjects = extractArrayMemberObjects(text, "characters")
+            val characters = characterObjects.mapNotNull(::parseRawCharacter)
+            val segments = segmentObjects.mapNotNull(::parseRawSegment)
+            if (segments.isEmpty()) return null
+            return ParsedDirectorResponse(characters = characters, segments = segments)
+        }
+
+        private fun parseRawCharacter(obj: JsonObject): RawAiCharacter? {
+            val name = obj.optString("name").trim()
+            if (name.isEmpty()) return null
+            val aliases = obj.optStringList("aliases")
+                .map { it.trim() }
+                .filter(String::isNotEmpty)
+                .distinct()
+                .take(MAX_ALIASES)
+            val rawPrompt = obj.optString("voiceDesignPrompt").ifBlank { obj.optString("voicePrompt") }
+            return RawAiCharacter(
+                name = name,
+                aliases = aliases,
+                gender = obj.optNullableString("gender"),
+                age = obj.optNullableString("age"),
+                isExtra = obj.optBoolean("isExtra", false),
+                voiceDesignPrompt = MimoProtocolHelper.stripSpeedWords(rawPrompt).take(200),
+            )
+        }
+
+        private fun parseRawSegment(obj: JsonObject): RawAiSegment? {
+            val atomIds = obj.optStringList("atomIds")
+                .map { it.trim() }
+                .filter(String::isNotEmpty)
+            if (atomIds.isEmpty()) return null
+            val type = normalizeSegmentType(obj.optString("type").ifBlank { obj.optString("segmentType") })
+            val speaker = obj.optString("speaker").ifBlank { obj.optString("speakerName") }.trim()
+            val emotion = SpeechEmotion.fromStorage(obj.optString("emotion")).storageValue
+            val rawDirector = obj.optString("director").ifBlank { obj.optString("directorInstruction") }
+            val cleanDirector = MimoProtocolHelper.stripSpeedWords(rawDirector).take(120).ifBlank { null }
+            val rawTags = obj.optStringList("audioTags")
+            val safeTags = MimoProtocolHelper.sanitizeAudioTags(rawTags, maxTags = 2)
+            return RawAiSegment(
+                atomIds = atomIds,
+                segmentType = type,
+                speakerName = speaker,
+                emotion = emotion,
+                directorInstruction = cleanDirector,
+                audioTags = safeTags,
+            )
         }
 
         internal fun parseDirectorJson(rawText: String): ParsedDirectorResponse {
-            val cleaned = stripCodeFences(rawText)
+            val withoutThink = stripThinkingBlocks(rawText)
+            val cleaned = stripCodeFences(withoutThink)
             val start = cleaned.indexOf('{')
+            require(start >= 0) { "AI 导演返回内容不含有效 JSON 对象" }
+
             val end = cleaned.lastIndexOf('}')
-            require(start >= 0 && end > start) { "AI 导演返回内容不含有效 JSON 对象" }
-            val root = JsonParser.parseString(cleaned.substring(start, end + 1)).asJsonObject
+            val root = (if (end > start) parseJsonObjectSafe(cleaned.substring(start, end + 1)) else null)
+                ?: extractFirstBalancedObject(cleaned, start)?.let(::parseJsonObjectSafe)
+
+            if (root == null) {
+                salvageTruncatedDirectorJson(cleaned)?.let { return it }
+                error("AI 导演返回内容不含有效 JSON 对象")
+            }
 
             val characters = root.optArray("characters").mapNotNull { element ->
-                val obj = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
-                val name = obj.optString("name").trim()
-                if (name.isEmpty()) return@mapNotNull null
-                val aliases = obj.optArray("aliases")
-                    .mapNotNull { it.takeIf { e -> e.isJsonPrimitive }?.asString?.trim()?.takeIf(String::isNotEmpty) }
-                    .distinct()
-                    .take(MAX_ALIASES)
-                val rawPrompt = obj.optString("voiceDesignPrompt").ifBlank { obj.optString("voicePrompt") }
-                RawAiCharacter(
-                    name = name,
-                    aliases = aliases,
-                    gender = obj.optNullableString("gender"),
-                    age = obj.optNullableString("age"),
-                    isExtra = obj.optBoolean("isExtra", false),
-                    voiceDesignPrompt = MimoProtocolHelper.stripSpeedWords(rawPrompt).take(200),
-                )
+                element.takeIf { it.isJsonObject }?.asJsonObject?.let(::parseRawCharacter)
             }
-
             val segments = root.optArray("segments").mapNotNull { element ->
-                val obj = element.takeIf { it.isJsonObject }?.asJsonObject ?: return@mapNotNull null
-                val atomIds = obj.optArray("atomIds")
-                    .mapNotNull { it.takeIf { e -> e.isJsonPrimitive }?.asString?.trim()?.takeIf(String::isNotEmpty) }
-                if (atomIds.isEmpty()) return@mapNotNull null
-                val type = normalizeSegmentType(obj.optString("type").ifBlank { obj.optString("segmentType") })
-                val speaker = obj.optString("speaker").ifBlank { obj.optString("speakerName") }.trim()
-                val emotion = SpeechEmotion.fromStorage(obj.optString("emotion")).storageValue
-                val rawDirector = obj.optString("director").ifBlank { obj.optString("directorInstruction") }
-                val cleanDirector = MimoProtocolHelper.stripSpeedWords(rawDirector).take(120).ifBlank { null }
-                val rawTags = obj.optArray("audioTags")
-                    .mapNotNull { it.takeIf { e -> e.isJsonPrimitive }?.asString }
-                val safeTags = MimoProtocolHelper.sanitizeAudioTags(rawTags, maxTags = 2)
-                RawAiSegment(
-                    atomIds = atomIds,
-                    segmentType = type,
-                    speakerName = speaker,
-                    emotion = emotion,
-                    directorInstruction = cleanDirector,
-                    audioTags = safeTags,
-                )
+                element.takeIf { it.isJsonObject }?.asJsonObject?.let(::parseRawSegment)
             }
-
             return ParsedDirectorResponse(characters = characters, segments = segments)
         }
 
@@ -1255,8 +1604,7 @@ class MimoChapterDirectorUseCase internal constructor(
         internal fun canonicalCharacterKey(name: String): String =
             normalizeNameKey(name).ifBlank { "unknown" }
 
-        private fun normalizeNameKey(raw: String): String = raw.trim()
-            .replace(Regex("\\s+"), "")
+        private fun normalizeNameKey(raw: String): String = WHITESPACE_REGEX.replace(raw.trim(), "")
             .lowercase()
 
         private fun buildCharacterLookup(
@@ -1292,6 +1640,17 @@ class MimoChapterDirectorUseCase internal constructor(
 
         private fun JsonObject.optArray(key: String): JsonArray =
             get(key)?.takeIf { it.isJsonArray }?.asJsonArray ?: JsonArray()
+
+        private fun JsonObject.optStringList(key: String): List<String> {
+            val element = get(key) ?: return emptyList()
+            return when {
+                element.isJsonArray -> element.asJsonArray.mapNotNull {
+                    it.takeIf { e -> e.isJsonPrimitive }?.asString
+                }
+                element.isJsonPrimitive -> listOf(element.asString)
+                else -> emptyList()
+            }
+        }
 
         private fun JsonObject.optString(key: String): String =
             get(key)?.takeIf { it.isJsonPrimitive }?.asString.orEmpty()

@@ -17,6 +17,7 @@ import io.legado.app.help.book.isLocal
 import io.legado.app.help.readaloud.mimo.ErrorSanitizer
 import io.legado.app.help.readaloud.mimo.MimoTtsOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -59,7 +60,15 @@ class MimoBackgroundDirectorScheduler internal constructor(
             }
         },
         hasCachedContent = { book, chapter -> book.isLocal || BookHelp.hasContent(book, chapter) },
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        scope = CoroutineScope(
+            SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+                val sanitized = safeSanitize(
+                    throwable.message ?: throwable.javaClass.simpleName,
+                    "AI 导演后台任务异常",
+                )
+                runCatching { AppLog.put("MiMo AI 导演后台协程异常: $sanitized", throwable) }
+            },
+        ),
     )
 
     private val _status = MutableStateFlow<MimoDirectorStatus>(MimoDirectorStatus.Idle)
@@ -74,6 +83,7 @@ class MimoBackgroundDirectorScheduler internal constructor(
         paragraphs: List<CanonicalSpeechParagraph>? = null,
         splitPolicy: ContentSplitPolicy = ContentSplitPolicies.Paragraph,
         forceReanalyze: Boolean = false,
+        preferredEngineId: String? = null,
     ) {
         if (book.bookUrl.isBlank() || chapter.index < 0 || chapter.isVolume) return
         val key = book.bookUrl to chapter.index
@@ -85,7 +95,7 @@ class MimoBackgroundDirectorScheduler internal constructor(
 
         val job = scope.launch {
             try {
-                if (!forceReanalyze && !isDirectorModeEnabled()) return@launch
+                if (!forceReanalyze && !isDirectorModeEnabled(preferredEngineId)) return@launch
                 if (!forceReanalyze && !paragraphs.isNullOrEmpty()) {
                     val existing = directorGateway.getChapterScript(book.bookUrl, chapter.index)
                     val hash = SpeechIdentity.chapterContentHash(paragraphs)
@@ -110,6 +120,7 @@ class MimoBackgroundDirectorScheduler internal constructor(
                     paragraphs = paragraphs,
                     splitPolicy = splitPolicy,
                     forceReanalyze = forceReanalyze,
+                    preferredMimoEngineId = preferredEngineId,
                 )
                 result.onSuccess { script ->
                     _status.value = MimoDirectorStatus.Ready(
@@ -120,8 +131,11 @@ class MimoBackgroundDirectorScheduler internal constructor(
                     )
                 }.onFailure { error ->
                     if (error is CancellationException) throw error
-                    val sanitized = ErrorSanitizer.sanitize(error.message).ifBlank { "AI 导演分析失败" }
-                    AppLog.put("MiMo AI 导演分析失败(第${chapter.index + 1}章): $sanitized", error)
+                    val sanitized = safeSanitize(
+                        error.message ?: error.javaClass.simpleName,
+                        "AI 导演分析失败",
+                    )
+                    runCatching { AppLog.put("MiMo AI 导演分析失败(第${chapter.index + 1}章): $sanitized", error) }
                     _status.value = MimoDirectorStatus.Error(
                         bookUrl = book.bookUrl,
                         chapterIndex = chapter.index,
@@ -130,6 +144,17 @@ class MimoBackgroundDirectorScheduler internal constructor(
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (error: Throwable) {
+                val sanitized = safeSanitize(
+                    error.message ?: error.javaClass.simpleName,
+                    "AI 导演分析失败",
+                )
+                runCatching { AppLog.put("MiMo AI 导演分析异常(第${chapter.index + 1}章): $sanitized", error) }
+                _status.value = MimoDirectorStatus.Error(
+                    bookUrl = book.bookUrl,
+                    chapterIndex = chapter.index,
+                    message = sanitized,
+                )
             } finally {
                 currentCoroutineContext()[Job]?.let { activeJobs.remove(key, it) }
             }
@@ -146,6 +171,7 @@ class MimoBackgroundDirectorScheduler internal constructor(
         currentChapterIndex: Int,
         progressRatio: Float,
         splitPolicy: ContentSplitPolicy = ContentSplitPolicies.Paragraph,
+        preferredEngineId: String? = null,
     ) {
         if (book.bookUrl.isBlank() || currentChapterIndex < 0) return
         if (!progressRatio.isFinite() || progressRatio < PRE_ANALYZE_PROGRESS_THRESHOLD) return
@@ -156,7 +182,7 @@ class MimoBackgroundDirectorScheduler internal constructor(
 
         val job = scope.launch {
             try {
-                if (!isDirectorModeEnabled()) {
+                if (!isDirectorModeEnabled(preferredEngineId)) {
                     preAnalysisAttempted.remove(nextKey)
                     return@launch
                 }
@@ -176,17 +202,29 @@ class MimoBackgroundDirectorScheduler internal constructor(
                     paragraphs = null,
                     splitPolicy = splitPolicy,
                     forceReanalyze = false,
+                    preferredMimoEngineId = preferredEngineId,
                 )
                 result.onFailure { error ->
                     if (error is CancellationException) throw error
-                    AppLog.put(
-                        "MiMo 预分析下一章失败(第${nextIndex + 1}章): ${ErrorSanitizer.sanitize(error.message)}",
-                        error,
+                    val sanitized = safeSanitize(
+                        error.message ?: error.javaClass.simpleName,
+                        "预分析下一章失败",
                     )
+                    runCatching {
+                        AppLog.put("MiMo 预分析下一章失败(第${nextIndex + 1}章): $sanitized", error)
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 preAnalysisAttempted.remove(nextKey)
                 throw cancelled
+            } catch (error: Throwable) {
+                val sanitized = safeSanitize(
+                    error.message ?: error.javaClass.simpleName,
+                    "预分析下一章异常",
+                )
+                runCatching {
+                    AppLog.put("MiMo 预分析下一章异常(第${nextIndex + 1}章): $sanitized", error)
+                }
             } finally {
                 currentCoroutineContext()[Job]?.let { activeJobs.remove(nextKey, it) }
             }
@@ -216,7 +254,17 @@ class MimoBackgroundDirectorScheduler internal constructor(
         }
     }
 
-    private suspend fun isDirectorModeEnabled(): Boolean {
+    private suspend fun isDirectorModeEnabled(preferredEngineId: String? = null): Boolean {
+        if (!preferredEngineId.isNullOrBlank()) {
+            val preferred = cloudTtsEngineGateway.get(preferredEngineId)
+            if (preferred != null &&
+                preferred.provider == CloudTtsProviderType.Mimo &&
+                preferred.enabled &&
+                preferred.apiKey.isNotBlank()
+            ) {
+                return MimoTtsOptions.parse(preferred.optionsJson).directorModeEnabled
+            }
+        }
         val mimoEngines = cloudTtsEngineGateway.getAll()
             .filter { it.provider == CloudTtsProviderType.Mimo && it.enabled && it.apiKey.isNotBlank() }
         val active = mimoEngines.firstOrNull() ?: return false
@@ -225,5 +273,11 @@ class MimoBackgroundDirectorScheduler internal constructor(
 
     companion object {
         const val PRE_ANALYZE_PROGRESS_THRESHOLD = 0.55f
+
+        private fun safeSanitize(raw: String?, fallback: String): String =
+            runCatching { ErrorSanitizer.sanitize(raw) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: fallback
     }
 }

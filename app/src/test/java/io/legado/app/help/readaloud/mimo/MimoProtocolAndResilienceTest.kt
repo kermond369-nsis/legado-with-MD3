@@ -14,6 +14,12 @@ import io.legado.app.domain.model.readaloud.ReadAloudVoice
 import io.legado.app.domain.model.readaloud.SpeechEngineRoute
 import io.legado.app.domain.model.readaloud.SpeechRoleType
 import io.legado.app.domain.model.readaloud.SpeechVoiceRouter
+import io.legado.app.domain.model.readaloud.mimo.ChapterDirectorScript
+import io.legado.app.domain.model.readaloud.mimo.CharacterVoiceDesignRecord
+import io.legado.app.domain.model.readaloud.mimo.DirectorCueAnnotation
+import io.legado.app.domain.model.readaloud.mimo.VoiceDesignCandidate
+import io.legado.app.domain.model.readaloud.mimo.VoiceDesignStatus
+import io.legado.app.help.readaloud.director.MimoChapterDirectorUseCase
 import io.legado.app.help.readaloud.playback.CloudTtsAudioSynthesizer
 import io.legado.app.help.readaloud.playback.CloudTtsProvider
 import io.legado.app.help.readaloud.playback.CloudTtsProviderRegistry
@@ -141,14 +147,128 @@ class MimoProtocolAndResilienceTest {
 
     @Test
     fun `ErrorSanitizer masks bearer headers api-key and key prefixes and truncates to 240 chars`() {
-        val raw = "Failed Authorization: Bearer tp-secret123456 api-key: sk-secret654321 and ttp-secret999999 " +
+        val raw = "Failed Authorization: Bearer tp-secret123456 api-key: sk-secret654321 api_key=rawSecret999 " +
+            "APIKEY: \"quotedSecret888\" and ttp-secret999999 " +
             "x".repeat(300)
         val sanitized = ErrorSanitizer.sanitize(raw)
         assertFalse(sanitized.contains("tp-secret123456"))
         assertFalse(sanitized.contains("sk-secret654321"))
+        assertFalse(sanitized.contains("rawSecret999"))
+        assertFalse(sanitized.contains("quotedSecret888"))
         assertFalse(sanitized.contains("ttp-secret999999"))
         assertTrue(sanitized.contains("Bearer ***"))
+        assertTrue(sanitized.contains("api-key: ***"))
+        assertTrue(sanitized.contains("api_key=***"))
         assertTrue(sanitized.length <= 240)
+    }
+
+    @Test
+    fun `Android ICU4C regex safety guard forbids POSIX bracket and character-class traps across MiMo patterns`() {
+        val patterns = linkedMapOf<String, String>().apply {
+            putAll(MimoProtocolHelper.regexPatterns())
+            put("MimoVoiceDesignClient.NON_ASCII_KEY_CHARS", MimoVoiceDesignClient.NON_ASCII_KEY_CHARS.pattern)
+            put("MimoChapterDirectorUseCase.WHITESPACE_REGEX", MimoChapterDirectorUseCase.WHITESPACE_REGEX.pattern)
+        }
+        assertTrue("Expected MiMo regex registry to be non-empty", patterns.size >= 15)
+
+        val violations = mutableListOf<String>()
+        for ((name, pattern) in patterns) {
+            // Confirm compiles cleanly on JVM too
+            Regex(pattern)
+            violations += findAndroidIcuRegexHazards(name, pattern)
+        }
+        assertTrue(
+            "Found Android ICU4C regex hazards:\n${violations.joinToString("\n")}",
+            violations.isEmpty(),
+        )
+
+        // Confirm speed-word regex with (?:=|:) still strips speech/speaking rate directives
+        val stripped = MimoProtocolHelper.stripSpeedWords("Calm tone, speech rate: 1.25x, speaking rate=2x, warm timbre")
+        assertFalse(stripped.contains("speech rate", ignoreCase = true))
+        assertFalse(stripped.contains("speaking rate", ignoreCase = true))
+        assertTrue(stripped.contains("warm timbre"))
+    }
+
+    @Test
+    fun `Gson deserialization of MiMo director models preserves non-null Kotlin defaults on partial JSON`() {
+        val annotation = GSON.fromJson("{}", DirectorCueAnnotation::class.java)
+        assertNotNull(annotation.speakerName)
+        assertNotNull(annotation.segmentType)
+        assertNotNull(annotation.audioTags)
+        assertTrue(annotation.audioTags.isEmpty())
+
+        val script = GSON.fromJson("{}", ChapterDirectorScript::class.java)
+        assertNotNull(script.bookUrl)
+        assertNotNull(script.contentHash)
+        assertNotNull(script.annotations)
+        assertNotNull(script.modelId)
+
+        val record = GSON.fromJson("{}", CharacterVoiceDesignRecord::class.java)
+        assertNotNull(record.bookUrl)
+        assertNotNull(record.characterKey)
+        assertNotNull(record.characterName)
+        assertNotNull(record.aliases)
+        assertNotNull(record.candidates)
+        assertEquals(VoiceDesignStatus.UNASSIGNED, record.status)
+
+        val candidate = GSON.fromJson("{}", VoiceDesignCandidate::class.java)
+        assertNotNull(candidate.id)
+        assertNotNull(candidate.filePath)
+    }
+
+    /**
+     * 静态扫描正则串中的 Android ICU4C (`com.android.icu.util.regex.PatternNative`) 已知禁忌：
+     * - 字符类 `[...]` 内出现 `[:` / `:]`（会被 ICU 解析为 POSIX/Unicode 属性并抛 PatternSyntaxException）；
+     * - 字符类内出现未转义 `[`、`--`（ICU 差集）、`&&`（ICU 交集）；
+     * - 字符类外出现未转义的 `]`。
+     */
+    private fun findAndroidIcuRegexHazards(name: String, pattern: String): List<String> {
+        val issues = mutableListOf<String>()
+        var inCharClass = false
+        var escaped = false
+        var i = 0
+        while (i < pattern.length) {
+            val ch = pattern[i]
+            if (escaped) {
+                escaped = false
+                i++
+                continue
+            }
+            if (ch == '\\') {
+                escaped = true
+                i++
+                continue
+            }
+            if (!inCharClass) {
+                if (ch == '[') {
+                    inCharClass = true
+                    if (i + 1 < pattern.length && pattern[i + 1] == ':') {
+                        issues += "$name: character class starts with '[:' at index $i -> $pattern"
+                    }
+                } else if (ch == ']') {
+                    issues += "$name: unescaped ']' outside character class at index $i -> $pattern"
+                }
+            } else {
+                when {
+                    ch == ']' -> inCharClass = false
+                    ch == '[' -> issues += "$name: unescaped '[' inside character class at index $i -> $pattern"
+                    ch == ':' && i + 1 < pattern.length && pattern[i + 1] == ']' -> {
+                        issues += "$name: character class ends with ':]' at index $i -> $pattern"
+                    }
+                    ch == '-' && i + 1 < pattern.length && pattern[i + 1] == '-' -> {
+                        issues += "$name: '--' inside character class at index $i -> $pattern"
+                    }
+                    ch == '&' && i + 1 < pattern.length && pattern[i + 1] == '&' -> {
+                        issues += "$name: '&&' inside character class at index $i -> $pattern"
+                    }
+                }
+            }
+            i++
+        }
+        if (inCharClass) {
+            issues += "$name: unclosed character class -> $pattern"
+        }
+        return issues
     }
 
     @Test

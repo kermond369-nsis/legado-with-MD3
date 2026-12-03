@@ -62,8 +62,9 @@ class OpenAiChatHandler : AiProtocolHandler {
         return retryWithBackoff(maxAttempts = 3, keyRotator = keyRotator) {
             val activeKey = keyRotator.currentKey
             val effectiveBaseUrl = resolveOpenAiCompatibleBaseUrl(provider.baseUrl, activeKey)
+            val chatPath = normalizeEndpointPath(provider.chatPath, "/chat/completions")
             val response = request.httpClient().newCallStrResponse {
-                url(effectiveBaseUrl + provider.chatPath)
+                url(effectiveBaseUrl + chatPath)
                 postJson(GSON.toJson(body))
                 addHeaders(
                     provider.aiRequestHeaders(
@@ -118,8 +119,9 @@ class OpenAiChatHandler : AiProtocolHandler {
         val response = retryWithBackoff(maxAttempts = 3, keyRotator = keyRotator) {
             val activeKey = keyRotator.currentKey
             val effectiveBaseUrl = resolveOpenAiCompatibleBaseUrl(provider.baseUrl, activeKey)
+            val chatPath = normalizeEndpointPath(provider.chatPath, "/chat/completions")
             request.httpClient().newCallResponse {
-                url(effectiveBaseUrl + provider.chatPath)
+                url(effectiveBaseUrl + chatPath)
                 postJson(GSON.toJson(body))
                 addHeaders(
                     provider.aiRequestHeaders(
@@ -179,7 +181,7 @@ class OpenAiChatHandler : AiProtocolHandler {
         return retryWithBackoff(maxAttempts = 2, keyRotator = keyRotator) {
             val activeKey = keyRotator.currentKey
             val effectiveBaseUrl = resolveOpenAiCompatibleBaseUrl(provider.baseUrl, activeKey)
-            val modelsUrl = provider.modelsPath?.let { effectiveBaseUrl + it }
+            val modelsUrl = provider.modelsPath?.let { effectiveBaseUrl + normalizeEndpointPath(it, "/models") }
                 ?: provider.modelsUrl?.let { resolveOpenAiCompatibleModelsUrl(it, activeKey) }
                 ?: (effectiveBaseUrl + "/models")
             val response = okHttpClient.newCallStrResponse {
@@ -203,28 +205,54 @@ class OpenAiChatHandler : AiProtocolHandler {
     }
 }
 
+private const val MIMO_PAYG_BASE_URL = "https://api.xiaomimimo.com/v1"
 private const val MIMO_TOKEN_PLAN_BASE_URL = "https://token-plan-cn.xiaomimimo.com/v1"
 
+internal fun normalizeEndpointPath(path: String, fallback: String): String {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return fallback
+    return if (trimmed.startsWith("/")) trimmed else "/$trimmed"
+}
+
 /**
- * MiMo Token Plan keys (`tp-` / `ttp-`) are rejected with HTTP 401 on `api.xiaomimimo.com`.
- * Automatically route them to the Token Plan gateway while leaving other providers untouched.
+ * MiMo Token Plan keys (`tp-` / `ttp-`) are rejected with HTTP 401 on `api.xiaomimimo.com`,
+ * and pay-as-you-go keys (`sk-`) are rejected on `token-plan-cn.xiaomimimo.com`.
+ * Also trims trailing slashes and accidental `/chat/completions` suffix to avoid `//chat/completions` 404s.
  */
 internal fun resolveOpenAiCompatibleBaseUrl(baseUrl: String, apiKey: String): String {
+    val normalized = baseUrl.trim().trimEnd('/').let { trimmed ->
+        if (trimmed.endsWith("/chat/completions", ignoreCase = true)) {
+            trimmed.dropLast("/chat/completions".length).trimEnd('/')
+        } else {
+            trimmed
+        }
+    }
     val key = apiKey.trim()
+    val lowerUrl = normalized.lowercase()
     val isTokenPlanKey = key.startsWith("tp-", ignoreCase = true) ||
         key.startsWith("ttp-", ignoreCase = true)
-    if (!isTokenPlanKey) return baseUrl
-    if ("api.xiaomimimo.com" !in baseUrl.lowercase()) return baseUrl
-    return MIMO_TOKEN_PLAN_BASE_URL
+    if (isTokenPlanKey && "api.xiaomimimo.com" in lowerUrl) {
+        return MIMO_TOKEN_PLAN_BASE_URL
+    }
+    if (key.startsWith("sk-", ignoreCase = true) && "token-plan-cn.xiaomimimo.com" in lowerUrl) {
+        return MIMO_PAYG_BASE_URL
+    }
+    return normalized
 }
 
 internal fun resolveOpenAiCompatibleModelsUrl(modelsUrl: String, apiKey: String): String {
+    val normalized = modelsUrl.trim().trimEnd('/')
     val key = apiKey.trim()
+    val lowerUrl = normalized.lowercase()
     val isTokenPlanKey = key.startsWith("tp-", ignoreCase = true) ||
         key.startsWith("ttp-", ignoreCase = true)
-    if (!isTokenPlanKey) return modelsUrl
-    if ("api.xiaomimimo.com" !in modelsUrl.lowercase()) return modelsUrl
-    return "$MIMO_TOKEN_PLAN_BASE_URL/models"
+    if (isTokenPlanKey && "api.xiaomimimo.com" in lowerUrl) {
+        return "$MIMO_TOKEN_PLAN_BASE_URL/models"
+    }
+    if (key.startsWith("sk-", ignoreCase = true) && "token-plan-cn.xiaomimimo.com" in lowerUrl) {
+        return "$MIMO_PAYG_BASE_URL/models"
+    }
+    return normalized
 }
 
 /**

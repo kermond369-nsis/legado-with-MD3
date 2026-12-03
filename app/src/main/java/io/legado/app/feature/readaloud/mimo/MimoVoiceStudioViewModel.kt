@@ -1,5 +1,6 @@
 package io.legado.app.feature.readaloud.mimo
 
+import android.media.AudioAttributes
 import android.media.MediaPlayer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -42,6 +43,7 @@ internal interface LocalAudioPreviewPlayer {
 
 internal class AndroidMediaPlayerPreviewPlayer : LocalAudioPreviewPlayer {
     private var mediaPlayer: MediaPlayer? = null
+    private var playGeneration: Long = 0L
 
     override fun play(
         filePath: String,
@@ -49,17 +51,35 @@ internal class AndroidMediaPlayerPreviewPlayer : LocalAudioPreviewPlayer {
         onError: (String) -> Unit,
     ) {
         stop()
+        val generation = ++playGeneration
         runCatching {
             val player = mediaPlayer ?: MediaPlayer().also { mediaPlayer = it }
             player.reset()
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
             player.setDataSource(filePath)
-            player.setOnCompletionListener { onCompleted() }
+            player.setOnCompletionListener {
+                if (generation == playGeneration) onCompleted()
+            }
             player.setOnErrorListener { _, what, extra ->
-                onError("音频试听失败 ($what/$extra)")
+                if (generation == playGeneration) {
+                    onError("音频试听失败 ($what/$extra)")
+                }
                 true
             }
-            player.prepare()
-            player.start()
+            player.setOnPreparedListener { prepared ->
+                if (generation == playGeneration) {
+                    runCatching { prepared.start() }.onFailure { error ->
+                        stop()
+                        onError(ErrorSanitizer.sanitize(error.localizedMessage).ifBlank { "音频试听失败" })
+                    }
+                }
+            }
+            player.prepareAsync()
         }.onFailure { error ->
             stop()
             onError(ErrorSanitizer.sanitize(error.localizedMessage).ifBlank { "音频试听失败" })
@@ -67,8 +87,12 @@ internal class AndroidMediaPlayerPreviewPlayer : LocalAudioPreviewPlayer {
     }
 
     override fun stop() {
+        playGeneration++
         runCatching {
             mediaPlayer?.let { player ->
+                player.setOnPreparedListener(null)
+                player.setOnCompletionListener(null)
+                player.setOnErrorListener(null)
                 if (player.isPlaying) {
                     player.stop()
                 }
@@ -78,6 +102,7 @@ internal class AndroidMediaPlayerPreviewPlayer : LocalAudioPreviewPlayer {
     }
 
     override fun release() {
+        playGeneration++
         runCatching { mediaPlayer?.release() }
         mediaPlayer = null
     }

@@ -1,9 +1,11 @@
 package io.legado.app.help.readaloud.mimo
 
+import androidx.annotation.Keep
 import com.google.gson.JsonParser
 import com.google.gson.annotations.SerializedName
 import io.legado.app.utils.GSON
 
+@Keep
 enum class MimoKeyKind(val storageValue: String) {
     AUTO("AUTO"),
     PAYG("PAYG"),
@@ -15,6 +17,7 @@ enum class MimoKeyKind(val storageValue: String) {
     }
 }
 
+@Keep
 enum class MimoTransportMode(val storageValue: String) {
     MP3("MP3"),
     HYBRID_FIRST_STREAM_PCM("HYBRID_FIRST_STREAM_PCM");
@@ -29,6 +32,7 @@ enum class MimoTransportMode(val storageValue: String) {
  * MiMo TTS 引擎扩展选项，持久化在 `CloudTtsEngineEntity.optionsJson` 中（零 Room Schema 迁移）。
  * 字段键名固定在 [SerializedName] 上以抵抗 R8 混淆。
  */
+@Keep
 data class MimoTtsOptions(
     @SerializedName("keyKind") val keyKind: String = MimoKeyKind.AUTO.storageValue,
     @SerializedName("transportMode") val transportMode: String = MimoTransportMode.MP3.storageValue,

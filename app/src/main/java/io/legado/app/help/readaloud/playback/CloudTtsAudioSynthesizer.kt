@@ -161,7 +161,7 @@ class CloudTtsAudioSynthesizer internal constructor(
             return emotionControl.style
         }
         val supportedStyles = runCatching {
-            GSON.fromJson(voice.emotionCatalogJson, Array<String>::class.java).toSet()
+            GSON.fromJson(voice.emotionCatalogJson, Array<String>::class.java)?.toSet().orEmpty()
         }.getOrDefault(emptySet())
         return emotionControl.style.takeIf { it in supportedStyles }
     }

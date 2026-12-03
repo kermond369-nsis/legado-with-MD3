@@ -13,6 +13,8 @@ import io.legado.app.data.entities.BookKnowledgeEntry
 import io.legado.app.data.entities.BookOutlineNode
 import io.legado.app.data.repository.MimoDirectorRepository
 import io.legado.app.data.repository.ai.applyChatReasoning
+import io.legado.app.data.repository.ai.normalizeEndpointPath
+import io.legado.app.data.repository.ai.resolveAnthropicCompatibleBaseUrl
 import io.legado.app.data.repository.ai.resolveOpenAiCompatibleBaseUrl
 import io.legado.app.data.repository.ai.resolveOpenAiCompatibleModelsUrl
 import io.legado.app.domain.gateway.AiProfileGateway
@@ -38,6 +40,7 @@ import io.legado.app.domain.model.AiProviderDraft
 import io.legado.app.domain.model.AiProviderPresets
 import io.legado.app.domain.model.AiReasoningLevel
 import io.legado.app.domain.model.AiTaskPresetConfig
+import io.legado.app.domain.model.AiTaskType
 import io.legado.app.domain.model.readaloud.BookVoiceBinding
 import io.legado.app.domain.model.readaloud.CanonicalSpeechParagraph
 import io.legado.app.domain.model.readaloud.ChapterSpeechAnalysis
@@ -492,12 +495,14 @@ class MimoDirectorUseCaseTest {
         ).getOrThrow()
         collector.join()
 
-        // 验证借用 MiMo 云 TTS Key 且默认走 mimo-v2.6-flash + Token Plan 端点 + OFF thinking
+        // 验证借用 MiMo 云 TTS Key 且默认走 mimo-v2.6-flash + Token Plan 端点 + OFF thinking + 显式 maxOutputTokens/超时
         assertEquals(1, capturedRequests.size)
         val req = capturedRequests.single()
         assertEquals(AiProviderPresets.DEFAULT_MIMO_FAST_MODEL, req.model.modelId)
         assertEquals("https://token-plan-cn.xiaomimimo.com/v1", req.model.provider.baseUrl)
         assertEquals(AiReasoningLevel.OFF, req.params.reasoningLevel)
+        assertEquals(MimoChapterDirectorUseCase.LLM_MAX_OUTPUT_TOKENS, req.params.maxOutputTokens)
+        assertEquals(MimoChapterDirectorUseCase.LLM_TIMEOUT_MS, req.timeoutMillis)
 
         // 验证事件总线与管线 A 同步
         assertEquals(1, events.size)
@@ -582,14 +587,22 @@ class MimoDirectorUseCaseTest {
         autoBody.applyChatReasoning(mediumReq.copy(params = AiGenerationParams(reasoningLevel = AiReasoningLevel.AUTO)))
         assertFalse(autoBody.containsKey("thinking"))
 
-        // OpenAiChatHandler Token Plan 自动路由校验
+        // OpenAiChatHandler & AnthropicHandler Token Plan 自动路由与末尾斜杠归一化校验
         assertEquals(
             "https://token-plan-cn.xiaomimimo.com/v1",
-            resolveOpenAiCompatibleBaseUrl("https://api.xiaomimimo.com/v1", "tp-fake-token"),
+            resolveOpenAiCompatibleBaseUrl("https://api.xiaomimimo.com/v1/", "tp-fake-token"),
         )
         assertEquals(
             "https://token-plan-cn.xiaomimimo.com/v1",
-            resolveOpenAiCompatibleBaseUrl("https://api.xiaomimimo.com/v1", "ttp-fake-token"),
+            resolveOpenAiCompatibleBaseUrl("https://api.xiaomimimo.com/v1/chat/completions", "ttp-fake-token"),
+        )
+        assertEquals(
+            "https://token-plan-cn.xiaomimimo.com/v1",
+            resolveOpenAiCompatibleBaseUrl("https://token-plan-cn.xiaomimimo.com/v1/", "tp-fake-token"),
+        )
+        assertEquals(
+            "https://api.xiaomimimo.com/v1",
+            resolveOpenAiCompatibleBaseUrl("https://token-plan-cn.xiaomimimo.com/v1/", "sk-fake-payg"),
         )
         assertEquals(
             "https://token-plan-cn.xiaomimimo.com/v1/models",
@@ -601,7 +614,16 @@ class MimoDirectorUseCaseTest {
         )
         assertEquals(
             "https://api.openai.com/v1",
-            resolveOpenAiCompatibleBaseUrl("https://api.openai.com/v1", "tp-fake-token"),
+            resolveOpenAiCompatibleBaseUrl("https://api.openai.com/v1/", "tp-fake-token"),
+        )
+        assertEquals("/chat/completions", normalizeEndpointPath("chat/completions", "/chat/completions"))
+        assertEquals(
+            "https://token-plan-cn.xiaomimimo.com/anthropic",
+            resolveAnthropicCompatibleBaseUrl("https://api.xiaomimimo.com/anthropic/", "tp-fake-token"),
+        )
+        assertEquals(
+            "https://api.xiaomimimo.com/anthropic",
+            resolveAnthropicCompatibleBaseUrl("https://token-plan-cn.xiaomimimo.com/anthropic/", "sk-fake-payg"),
         )
 
         // AiProviderPresets 校验
@@ -878,6 +900,240 @@ class MimoDirectorUseCaseTest {
         scheduler.cancelBook(book.bookUrl)
         schedScope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
         assertEquals(MimoDirectorStatus.Idle, scheduler.observeStatus().value)
+    }
+
+    @Test
+    fun `parseDirectorJson recovers from think tags trailing commas string atomIds and truncated tail`() {
+        val withThinkAndTrailingComma = """
+            <think>
+            分析对话结构，注意 {"fake": 1} 不应干扰 JSON 提取。
+            </think>
+            ```json
+            {
+              "characters": [
+                {"name": "林墨", "aliases": "墨哥", "gender": "male", "age": "young_adult", "isExtra": false, "voiceDesignPrompt": "沉稳男声",},
+              ],
+              "segments": [
+                {"atomIds": "p0:0:5", "type": "dialogue", "speaker": "林墨", "emotion": "calm", "director": "低声说，", "audioTags": "[叹气]",},
+              ],
+            }
+            ```
+        """.trimIndent()
+        val parsed = MimoChapterDirectorUseCase.parseDirectorJson(withThinkAndTrailingComma)
+        assertEquals(1, parsed.characters.size)
+        assertEquals(listOf("墨哥"), parsed.characters.first().aliases)
+        assertEquals(1, parsed.segments.size)
+        assertEquals(listOf("p0:0:5"), parsed.segments.first().atomIds)
+        assertEquals(listOf("[叹气]"), parsed.segments.first().audioTags)
+
+        // 模拟输出触达 max_tokens 被截断在最后一条 segment 中间
+        val truncated = """
+            {
+              "characters": [{"name": "苏晴", "aliases": [], "gender": "female", "age": "young_adult", "isExtra": false, "voiceDesignPrompt": "清甜女声"}],
+              "segments": [
+                {"atomIds": ["p0:0:6"], "type": "narrator", "speaker": "旁白", "emotion": "calm", "director": "", "audioTags": []},
+                {"atomIds": ["p0:6:12"], "type": "dialogue", "speaker": "苏晴", "emotion": "cheerful", "director": "笑意盈盈", "audioTags": ["[轻笑]"]},
+                {"atomIds": ["p1:0:8"], "type": "dial
+        """.trimIndent()
+        val salvaged = MimoChapterDirectorUseCase.parseDirectorJson(truncated)
+        assertEquals(1, salvaged.characters.size)
+        assertEquals(2, salvaged.segments.size)
+        assertEquals("苏晴", salvaged.segments[1].speakerName)
+    }
+
+    @Test
+    fun `broken primary CHAT preset falls back to active preferred MiMo TTS engine without failing chapter`() = runBlocking {
+        val dir = tempFolder.newFolder("director-fallback")
+        val directorRepo = MimoDirectorRepository(File(dir, "director"))
+        val speechGateway = FakeChapterSpeechGateway()
+        val knowledgeGateway = FakeBookKnowledgeGateway()
+        val voiceGateway = FakeReadAloudVoiceGateway()
+        val engineGateway = FakeCloudTtsEngineGateway(
+            listOf(
+                CloudTtsEngine(
+                    id = "mimo-old",
+                    name = "Old MiMo",
+                    provider = CloudTtsProviderType.Mimo,
+                    apiKey = "sk-fake-old-payg-key",
+                    enabled = true,
+                ),
+                CloudTtsEngine(
+                    id = "mimo-active",
+                    name = "Active MiMo",
+                    provider = CloudTtsProviderType.Mimo,
+                    apiKey = "tp-fake-active-token-plan",
+                    enabled = true,
+                ),
+            ),
+        )
+        val brokenChatProfile = object : AiProfileGateway by EmptyAiProfileGateway() {
+            override suspend fun getTaskPreset(taskType: String): AiTaskPresetConfig? {
+                if (taskType != AiTaskType.CHAT) return null
+                return AiTaskPresetConfig(
+                    id = "chat-broken",
+                    taskType = AiTaskType.CHAT,
+                    name = "Broken Chat",
+                    model = AiModelConfig(
+                        id = "broken-chat-model",
+                        provider = AiProviderConfig(
+                            id = "broken_openai",
+                            name = "Broken",
+                            protocol = AiProtocol.OPENAI_CHAT_COMPLETIONS,
+                            baseUrl = "https://broken.invalid/v1",
+                            apiKey = "sk-expired-chat-key",
+                        ),
+                        displayName = "Broken",
+                        modelId = "gpt-expired",
+                    ),
+                    promptTemplate = "",
+                )
+            }
+        }
+        val p0 = CanonicalSpeechParagraph(0, "门开了。“你好。”", 0)
+        val atoms = AiSpeechAtomizer.atomize(p0)
+        val calledModels = mutableListOf<Pair<String, String>>()
+        val fakeAiText = FakeAiTextGateway { req ->
+            calledModels += req.model.modelId to req.model.provider.apiKey
+            if (req.model.modelId == "gpt-expired") {
+                Result.failure(IllegalStateException("HTTP 401: invalid api-key: sk-expired-chat-key"))
+            } else {
+                Result.success(
+                    AiGenerateResponse(
+                        """{"characters":[],"segments":[{"atomIds":["${atoms[0].id}"],"type":"narrator","speaker":"旁白","emotion":"calm","director":"","audioTags":[]},{"atomIds":["${atoms[1].id}"],"type":"dialogue","speaker":"林风","emotion":"calm","director":"","audioTags":[]}]}""",
+                    ),
+                )
+            }
+        }
+        val roleUseCase = MimoRoleVoiceDesignUseCase(
+            directorRepo, engineGateway, voiceGateway, knowledgeGateway,
+            MimoVoiceDesignClient({ File(dir, "files") }, OkHttpClient()),
+        )
+        val directorUseCase = MimoChapterDirectorUseCase(
+            directorGateway = directorRepo,
+            aiProfileGateway = brokenChatProfile,
+            aiTextGateway = fakeAiText,
+            cloudTtsEngineGateway = engineGateway,
+            chapterSpeechGateway = speechGateway,
+            bookKnowledgeGateway = knowledgeGateway,
+            readSettingsGateway = FakeReadSettingsGateway(),
+            roleVoiceDesignUseCase = roleUseCase,
+            bookCastMemoryProvider = { null },
+            chapterListProvider = { emptyList() },
+            chapterLoader = { _, _, _ -> null },
+            autoDesignScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+        )
+
+        val script = directorUseCase.analyzeParagraphs(
+            bookUrl = "book://fallback",
+            chapterIndex = 0,
+            chapterTitle = "第一章",
+            paragraphs = listOf(p0),
+            triggerAutoVoiceDesign = false,
+            preferredMimoEngineId = "mimo-active",
+        ).getOrThrow()
+
+        assertEquals(2, calledModels.size)
+        assertEquals("gpt-expired" to "sk-expired-chat-key", calledModels[0])
+        assertEquals(AiProviderPresets.DEFAULT_MIMO_FAST_MODEL to "tp-fake-active-token-plan", calledModels[1])
+        assertEquals(AiProviderPresets.DEFAULT_MIMO_FAST_MODEL, script.modelId)
+    }
+
+    @Test
+    fun `background scheduler never crashes on failure or unexpected exception and sanitizes Error status`() = runBlocking {
+        val dir = tempFolder.newFolder("sched-error")
+        val directorRepo = MimoDirectorRepository(File(dir, "director"))
+        val speechGateway = FakeChapterSpeechGateway()
+        val knowledgeGateway = FakeBookKnowledgeGateway()
+        val voiceGateway = FakeReadAloudVoiceGateway()
+        val engineGateway = FakeCloudTtsEngineGateway(
+            listOf(
+                CloudTtsEngine(
+                    id = "mimo-1",
+                    name = "MiMo",
+                    provider = CloudTtsProviderType.Mimo,
+                    apiKey = "tp-fake-secret-999999",
+                    enabled = true,
+                ),
+            ),
+        )
+        val failingAi = FakeAiTextGateway {
+            Result.failure(
+                IllegalStateException(
+                    "HTTP 403: api-key: tp-fake-secret-999999 Authorization: Bearer sk-leaked888888",
+                ),
+            )
+        }
+        val roleUseCase = MimoRoleVoiceDesignUseCase(
+            directorRepo, engineGateway, voiceGateway, knowledgeGateway,
+            MimoVoiceDesignClient({ File(dir, "files") }, OkHttpClient()),
+        )
+        val directorUseCase = MimoChapterDirectorUseCase(
+            directorGateway = directorRepo,
+            aiProfileGateway = EmptyAiProfileGateway(),
+            aiTextGateway = failingAi,
+            cloudTtsEngineGateway = engineGateway,
+            chapterSpeechGateway = speechGateway,
+            bookKnowledgeGateway = knowledgeGateway,
+            readSettingsGateway = FakeReadSettingsGateway(),
+            roleVoiceDesignUseCase = roleUseCase,
+            bookCastMemoryProvider = { null },
+            chapterListProvider = { emptyList() },
+            chapterLoader = { _, _, _ -> null },
+            autoDesignScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined),
+        )
+
+        val schedJob = SupervisorJob()
+        val scheduler = MimoBackgroundDirectorScheduler(
+            chapterDirectorUseCase = directorUseCase,
+            directorGateway = directorRepo,
+            cloudTtsEngineGateway = engineGateway,
+            chapterProvider = { _, _ -> null },
+            hasCachedContent = { _, _ -> false },
+            scope = CoroutineScope(schedJob + Dispatchers.Unconfined),
+        )
+        val book = Book(bookUrl = "book://err", name = "异常测试")
+        val chapter = BookChapter(url = "ch-0", title = "第一章", bookUrl = book.bookUrl, index = 0)
+        val p0 = CanonicalSpeechParagraph(0, "夜色渐沉。", 0)
+
+        try {
+            scheduler.scheduleCurrentChapter(book, chapter, paragraphs = listOf(p0), preferredEngineId = "mimo-1")
+            schedJob.children.toList().forEach { it.join() }
+
+            val status = scheduler.observeStatus().value
+            assertTrue("Expected MimoDirectorStatus.Error but got $status", status is MimoDirectorStatus.Error)
+            val errStatus = status as MimoDirectorStatus.Error
+            assertFalse(errStatus.message.contains("tp-fake-secret-999999"))
+            assertFalse(errStatus.message.contains("sk-leaked888888"))
+            assertTrue(errStatus.message.contains("HTTP 403"))
+        } finally {
+            schedJob.cancel()
+        }
+
+        // 同时验证前置检查抛异常（如网关崩溃）也不崩溃主线程/协程作用域
+        val throwingEngineGateway = object : CloudTtsEngineGateway by engineGateway {
+            override suspend fun get(id: String): CloudTtsEngine? = error("db locked api_key=tp-hidden123456")
+        }
+        val schedJob2 = SupervisorJob()
+        val resilientScheduler = MimoBackgroundDirectorScheduler(
+            chapterDirectorUseCase = directorUseCase,
+            directorGateway = directorRepo,
+            cloudTtsEngineGateway = throwingEngineGateway,
+            chapterProvider = { _, _ -> null },
+            hasCachedContent = { _, _ -> false },
+            scope = CoroutineScope(schedJob2 + Dispatchers.Unconfined),
+        )
+        try {
+            resilientScheduler.scheduleCurrentChapter(book, chapter, paragraphs = listOf(p0), preferredEngineId = "mimo-1")
+            schedJob2.children.toList().forEach { it.join() }
+
+            val status = resilientScheduler.observeStatus().value
+            assertTrue(status is MimoDirectorStatus.Error)
+            val errStatus = status as MimoDirectorStatus.Error
+            assertFalse(errStatus.message.contains("tp-hidden123456"))
+            assertTrue(errStatus.message.contains("db locked"))
+        } finally {
+            schedJob2.cancel()
+        }
     }
 
     private fun syntheticMp3Bytes(frameCount: Int): ByteArray {

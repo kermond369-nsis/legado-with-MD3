@@ -681,6 +681,7 @@ abstract class BaseReadAloudService : BaseService(),
         chapterIndex: Int,
         paragraphs: List<CanonicalSpeechParagraph>,
         splitPolicy: ContentSplitPolicy,
+        scheduleDirectorIfMissing: Boolean = true,
     ): List<SpeechPlanItem> {
         if (bookUrl.isEmpty()) return emptyList()
         val multiSpeakerOn = ReadConfig.useMultiSpeaker
@@ -718,19 +719,22 @@ abstract class BaseReadAloudService : BaseService(),
             AppLog.put("生成多角色朗读计划失败，使用原朗读方式\n${it.localizedMessage}", it)
         }.getOrDefault(emptyList())
         if (mimoDirectorActive) {
-            val book = bookSession.book
-            val chapter = bookSession.input?.chapter
-            if (book != null && chapter != null && chapter.index == chapterIndex) {
-                runCatching {
-                    get<MimoBackgroundDirectorScheduler>(MimoBackgroundDirectorScheduler::class.java)
-                        .scheduleCurrentChapter(
-                            book = book,
-                            chapter = chapter,
-                            paragraphs = paragraphs,
-                            splitPolicy = splitPolicy,
-                        )
-                }.onFailure {
-                    AppLog.put("调度 MiMo AI 导演分析失败: ${it.localizedMessage}", it)
+            if (scheduleDirectorIfMissing) {
+                val book = bookSession.book
+                val chapter = bookSession.input?.chapter
+                if (book != null && chapter != null && chapter.index == chapterIndex) {
+                    runCatching {
+                        get<MimoBackgroundDirectorScheduler>(MimoBackgroundDirectorScheduler::class.java)
+                            .scheduleCurrentChapter(
+                                book = book,
+                                chapter = chapter,
+                                paragraphs = paragraphs,
+                                splitPolicy = splitPolicy,
+                                preferredEngineId = ReadAloud.coordinatorDefaultEngineId,
+                            )
+                    }.onFailure {
+                        AppLog.put("调度 MiMo AI 导演分析失败: ${it.localizedMessage}", it)
+                    }
                 }
             }
             // MiMo 导演模式走管线 A + 导演 Sidecar：绕过管线 B CastSpeechOverlay 防止抹杀角色与导演标注，
@@ -928,6 +932,7 @@ abstract class BaseReadAloudService : BaseService(),
                                 currentChapterIndex = chapter.chapterIndex,
                                 progressRatio = ratio,
                                 splitPolicy = contentSplitPolicy(),
+                                preferredEngineId = ReadAloud.coordinatorDefaultEngineId,
                             )
                     }
                 }

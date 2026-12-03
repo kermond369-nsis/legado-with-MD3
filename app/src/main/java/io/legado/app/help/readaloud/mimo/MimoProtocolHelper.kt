@@ -15,6 +15,10 @@ import java.util.Locale
 object EndpointUrlPolicy {
     private val LOOPBACK_HTTP = Regex("""(?i)^http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/.*)?$""")
 
+    internal fun regexPatterns(): Map<String, String> = mapOf(
+        "EndpointUrlPolicy.LOOPBACK_HTTP" to LOOPBACK_HTTP.pattern,
+    )
+
     fun isAllowed(raw: String): Boolean {
         val trimmed = raw.trim()
         if (trimmed.startsWith("https://", ignoreCase = true) && trimmed.length > "https://".length) {
@@ -24,23 +28,39 @@ object EndpointUrlPolicy {
     }
 }
 
-/** 错误文本脱敏与截断，防止 Authorization / api-key / sk- / tp- / ttp- 密钥泄露到日志或弹窗。 */
+/**
+ * 错误文本脱敏与截断，防止 Authorization / api-key / sk- / tp- / ttp- 密钥泄露到日志或弹窗。
+ *
+ * 所有正则严格避开 Android ICU4C 字符类禁忌（禁止字符类内出现 `[:` / `:]` / `--` / `&&`）。
+ */
 object ErrorSanitizer {
-    private val SENSITIVE_BEARER = Regex("""(?i)Bearer\s+[A-Za-z0-9._\-+=/:]+""")
-    private val SENSITIVE_HEADER_KEY = Regex("""(?i)(api[-_]?key\s*[:=]\s*["']?)[A-Za-z0-9._\-+=/:]+""")
+    private val SENSITIVE_BEARER = Regex("""(?i)Bearer\s+[A-Za-z0-9:._\-+=/]+""")
+    private val SENSITIVE_HEADER_KEY = Regex("""(?i)(api[-_]?key\s*(?:=|:)\s*["']?)[A-Za-z0-9:._\-+=/]+""")
     private val SENSITIVE_PREFIX_KEY = Regex("""(?i)\b(?:sk|ttp|tp)-[A-Za-z0-9_\-]{4,}""")
     private val WHITESPACE = Regex("""\s+""")
+
+    internal fun regexPatterns(): Map<String, String> = mapOf(
+        "ErrorSanitizer.SENSITIVE_BEARER" to SENSITIVE_BEARER.pattern,
+        "ErrorSanitizer.SENSITIVE_HEADER_KEY" to SENSITIVE_HEADER_KEY.pattern,
+        "ErrorSanitizer.SENSITIVE_PREFIX_KEY" to SENSITIVE_PREFIX_KEY.pattern,
+        "ErrorSanitizer.WHITESPACE" to WHITESPACE.pattern,
+    )
 
     fun sanitize(raw: String?, maxLen: Int = 240): String {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return ""
-        return text
-            .replace(SENSITIVE_BEARER, "Bearer ***")
-            .replace(SENSITIVE_HEADER_KEY, "$1***")
-            .replace(SENSITIVE_PREFIX_KEY, "***")
-            .replace(WHITESPACE, " ")
-            .trim()
-            .take(maxLen.coerceAtLeast(1))
+        val limit = maxLen.coerceAtLeast(1)
+        return runCatching {
+            text
+                .replace(SENSITIVE_BEARER, "Bearer ***")
+                .replace(SENSITIVE_HEADER_KEY, "$1***")
+                .replace(SENSITIVE_PREFIX_KEY, "***")
+                .replace(WHITESPACE, " ")
+                .trim()
+                .take(limit)
+        }.getOrElse {
+            text.take(limit)
+        }
     }
 }
 
@@ -179,14 +199,29 @@ object MimoProtocolHelper {
         Regex("""(?:快速|慢速|倍速|极速|高速|低速)地?(?=朗读|说话|念|读|表达|语气|$|[，。、；,!?.])"""),
         Regex("""(?i)\b(?:fast|slow|quick|rapid|brisk|sluggish|moderate|normal)\s+(?:pace|speed|tempo|delivery|speaking\s+rate|speech\s+rate)\b"""),
         Regex("""(?i)\b(?:speak|talk|read|deliver)\s+(?:much\s+|slightly\s+)?(?:faster|slower|quickly|slowly|rapidly)\b"""),
-        Regex("""(?i)\b(?:speech|speaking)\s+rate\s*[:=]?\s*\d+(?:\.\d+)?x?\b"""),
+        Regex("""(?i)\b(?:speech|speaking)\s+rate\s*(?:=|:)?\s*\d+(?:\.\d+)?x?\b"""),
     )
 
     private val REDUNDANT_SEPARATORS = Regex("""[，、；,;]{2,}""")
     private val EDGE_SEPARATORS = Regex("""^[，、；,;\s]+|[，、；,;\s]+$""")
     private val MULTI_SPACE = Regex("""\s{2,}""")
     private val INLINE_TAG_OR_STYLE = Regex("""^(\([^)]*\)|\[[^\]]*\])+\s*""")
-    private val ANY_SQUARE_TAG = Regex("""\[[^\]]*]""")
+    private val ANY_SQUARE_TAG = Regex("""\[[^\]]*\]""")
+    private val WHITESPACE_CHARS = Regex("""\s+""")
+
+    internal fun regexPatterns(): Map<String, String> = buildMap {
+        putAll(EndpointUrlPolicy.regexPatterns())
+        putAll(ErrorSanitizer.regexPatterns())
+        SPEED_PATTERNS.forEachIndexed { idx, regex ->
+            put("MimoProtocolHelper.SPEED_PATTERNS[$idx]", regex.pattern)
+        }
+        put("MimoProtocolHelper.REDUNDANT_SEPARATORS", REDUNDANT_SEPARATORS.pattern)
+        put("MimoProtocolHelper.EDGE_SEPARATORS", EDGE_SEPARATORS.pattern)
+        put("MimoProtocolHelper.MULTI_SPACE", MULTI_SPACE.pattern)
+        put("MimoProtocolHelper.INLINE_TAG_OR_STYLE", INLINE_TAG_OR_STYLE.pattern)
+        put("MimoProtocolHelper.ANY_SQUARE_TAG", ANY_SQUARE_TAG.pattern)
+        put("MimoProtocolHelper.WHITESPACE_CHARS", WHITESPACE_CHARS.pattern)
+    }
 
     private val MPEG1_L3_BITRATES = intArrayOf(
         0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0
@@ -447,7 +482,7 @@ object MimoProtocolHelper {
     }
 
     fun decodeBase64(raw: String): ByteArray? = runCatching {
-        val cleaned = raw.replace(Regex("\\s+"), "")
+        val cleaned = WHITESPACE_CHARS.replace(raw, "")
         if (cleaned.isEmpty()) return@runCatching null
         Base64.getDecoder().decode(cleaned)
     }.getOrNull()

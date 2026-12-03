@@ -1006,7 +1006,11 @@ class HttpReadAloudService : BaseReadAloudService(),
      *   不调用 `failSynthesis()` 暂停全章；
      * - 支持热替换后从 [startIndex] 续跑尾段，不打断正在播放的音频。
      */
-    private fun startDownloadPipeline(startIndex: Int, generation: Long) {
+    private fun startDownloadPipeline(
+        startIndex: Int,
+        generation: Long,
+        preferStreamingForStart: Boolean = true,
+    ) {
         downloadTask?.cancel()
         preDownloadJob?.cancel()
         val bookUrl = bookSession.book?.bookUrl
@@ -1074,7 +1078,7 @@ class HttpReadAloudService : BaseReadAloudService(),
                                 prepareCueForPlayback(
                                     bookUrl = bookUrl,
                                     synthesis = synthesis,
-                                    preferStreamingPcm = isFirstCue,
+                                    preferStreamingPcm = isFirstCue && preferStreamingForStart,
                                 )
                             }
                         }
@@ -1371,6 +1375,7 @@ class HttpReadAloudService : BaseReadAloudService(),
                         chapterIndex = chapter.chapterIndex,
                         paragraphs = chapter.canonicalSpeechParagraphs(splitByPage, splitPolicy),
                         splitPolicy = splitPolicy,
+                        scheduleDirectorIfMissing = false,
                     )
                 }.getOrDefault(emptyList())
             }
@@ -1384,7 +1389,11 @@ class HttpReadAloudService : BaseReadAloudService(),
                     if (!useStreamPlayback() && lastEnqueuedCueIndex >= 0 &&
                         lastEnqueuedCueIndex < contentList.lastIndex
                     ) {
-                        startDownloadPipeline(lastEnqueuedCueIndex + 1, generation)
+                        startDownloadPipeline(
+                            startIndex = lastEnqueuedCueIndex + 1,
+                            generation = generation,
+                            preferStreamingForStart = false,
+                        )
                     }
                     return@withContext
                 }
@@ -1460,7 +1469,11 @@ class HttpReadAloudService : BaseReadAloudService(),
 
                 val nextResumeIndex = maxOf(nowSpeak, preservedEnqueuedEnd + 1)
                 if (!useStreamPlayback() && nextResumeIndex < contentList.size) {
-                    startDownloadPipeline(nextResumeIndex, generation)
+                    startDownloadPipeline(
+                        startIndex = nextResumeIndex,
+                        generation = generation,
+                        preferStreamingForStart = false,
+                    )
                 }
             }
         }
@@ -1528,6 +1541,7 @@ class HttpReadAloudService : BaseReadAloudService(),
             chapterIndex = chapter.index,
             paragraphs = readAloudChapter.canonicalSpeechParagraphs(splitByPage, splitPolicy),
             splitPolicy = splitPolicy,
+            scheduleDirectorIfMissing = false,
         )
         // 与实时朗读共用同一条标题判定：预合成文件名与播放队列必须逐句对齐，
         // 否则开关关掉后播放端少一条 cue，整章文件下标会错位

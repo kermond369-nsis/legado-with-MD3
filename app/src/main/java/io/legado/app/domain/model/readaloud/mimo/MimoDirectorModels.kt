@@ -12,10 +12,10 @@ import kotlinx.coroutines.flow.asSharedFlow
  */
 @Keep
 data class DirectorCueAnnotation(
-    @SerializedName("chapterStart") val chapterStart: Int,
-    @SerializedName("chapterEnd") val chapterEnd: Int,
-    @SerializedName("speakerName") val speakerName: String,
-    @SerializedName("segmentType") val segmentType: String,
+    @SerializedName("chapterStart") val chapterStart: Int = 0,
+    @SerializedName("chapterEnd") val chapterEnd: Int = 0,
+    @SerializedName("speakerName") val speakerName: String = "",
+    @SerializedName("segmentType") val segmentType: String = TYPE_UNKNOWN,
     @SerializedName("directorInstruction") val directorInstruction: String? = null,
     @SerializedName("audioTags") val audioTags: List<String> = emptyList(),
     @SerializedName("characterKey") val characterKey: String? = null,
@@ -34,9 +34,9 @@ data class DirectorCueAnnotation(
  */
 @Keep
 data class ChapterDirectorScript(
-    @SerializedName("bookUrl") val bookUrl: String,
-    @SerializedName("chapterIndex") val chapterIndex: Int,
-    @SerializedName("contentHash") val contentHash: String,
+    @SerializedName("bookUrl") val bookUrl: String = "",
+    @SerializedName("chapterIndex") val chapterIndex: Int = 0,
+    @SerializedName("contentHash") val contentHash: String = "",
     @SerializedName("annotations") val annotations: List<DirectorCueAnnotation> = emptyList(),
     @SerializedName("generatedAtMs") val generatedAtMs: Long = System.currentTimeMillis(),
     @SerializedName("modelId") val modelId: String = "",
@@ -68,10 +68,10 @@ enum class VoiceDesignStatus {
  */
 @Keep
 data class VoiceDesignCandidate(
-    @SerializedName("id") val id: String,
-    @SerializedName("filePath") val filePath: String,
-    @SerializedName("durationMs") val durationMs: Long,
-    @SerializedName("fileBytes") val fileBytes: Long,
+    @SerializedName("id") val id: String = "",
+    @SerializedName("filePath") val filePath: String = "",
+    @SerializedName("durationMs") val durationMs: Long = 0L,
+    @SerializedName("fileBytes") val fileBytes: Long = 0L,
     @SerializedName("createdAtMs") val createdAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -80,9 +80,9 @@ data class VoiceDesignCandidate(
  */
 @Keep
 data class CharacterVoiceDesignRecord(
-    @SerializedName("bookUrl") val bookUrl: String,
-    @SerializedName("characterKey") val characterKey: String,
-    @SerializedName("characterName") val characterName: String,
+    @SerializedName("bookUrl") val bookUrl: String = "",
+    @SerializedName("characterKey") val characterKey: String = "",
+    @SerializedName("characterName") val characterName: String = "",
     @SerializedName("aliases") val aliases: List<String> = emptyList(),
     @SerializedName("gender") val gender: String? = null,
     @SerializedName("age") val age: String? = null,

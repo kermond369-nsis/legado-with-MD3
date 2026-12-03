@@ -225,7 +225,7 @@ class MimoVoiceDesignClient(
     }
 
     private fun safeFileKey(raw: String): String {
-        val ascii = raw.trim().replace(Regex("[^A-Za-z0-9_-]"), "").take(20)
+        val ascii = NON_ASCII_KEY_CHARS.replace(raw.trim(), "").take(20)
         val hash = MimoProtocolHelper.sha256Hex(raw.trim()).take(10)
         return if (ascii.isNotEmpty()) "${ascii}_$hash" else "char_$hash"
     }
@@ -252,5 +252,6 @@ class MimoVoiceDesignClient(
     companion object {
         private const val VOICE_CLONES_DIR = "voice_clones"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        internal val NON_ASCII_KEY_CHARS = Regex("[^A-Za-z0-9_-]")
     }
 }
